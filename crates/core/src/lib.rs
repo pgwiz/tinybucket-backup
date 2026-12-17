@@ -1,6 +1,7 @@
 //! TinyBucket Backup core engine.
 //!
-//! Phase 1: local snapshot store, config profiles (server/personal),
+//! Phase 1-2: local snapshot store, config v2 (validation, env overrides,
+//! per-profile defaults, doctor), profiles (server/personal),
 //! hybrid key model types, and a `SnapshotStore` trait that the
 //! TinyBucket S3 backend will implement in a later phase.
 //!
@@ -76,6 +77,50 @@ impl Profile {
             Profile::Personal => 90,
         }
     }
+    pub fn defaults(&self) -> ProfileDefaults {
+        match self {
+            Profile::Server => ProfileDefaults {
+                keep_snapshots: 30,
+                verify_on_backup: true,
+                follow_symlinks: false,
+                bandwidth_limit_kbps: None,
+            },
+            Profile::Personal => ProfileDefaults {
+                keep_snapshots: 90,
+                verify_on_backup: true,
+                follow_symlinks: false,
+                bandwidth_limit_kbps: None,
+            },
+        }
+    }
+}
+
+/// Per-profile config defaults applied when a key is absent (v1 files
+/// and hand-written v2 files both benefit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfileDefaults {
+    pub keep_snapshots: u32,
+    pub verify_on_backup: bool,
+    pub follow_symlinks: bool,
+    pub bandwidth_limit_kbps: Option<u64>,
+}
+
+impl EscrowPolicy {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" | "off" | "false" => Ok(EscrowPolicy::None),
+            "server" | "server-escrow" | "escrow" => Ok(EscrowPolicy::ServerEscrow),
+            other => Err(Error::InvalidConfig(format!(
+                "unknown escrow '{other}' (expected none|server)"
+            ))),
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EscrowPolicy::None => "none",
+            EscrowPolicy::ServerEscrow => "server",
+        }
+    }
 }
 
 // ---------- Hybrid key model ----------
@@ -115,31 +160,75 @@ impl Default for KeyModel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Config schema version. Current: 2. Version 1 files load with
+    /// per-profile defaults filled in and are rewritten as v2 on save.
+    pub version: u32,
     pub profile: Profile,
     pub device_name: String,
     pub sources: Vec<PathBuf>,
     pub store_dir: PathBuf,
     pub endpoint: Option<String>, // TinyBucket endpoint, later phases
     pub bucket: Option<String>,
+    pub keep_snapshots: u32,
+    pub verify_on_backup: bool,
+    pub follow_symlinks: bool,
+    /// None = unlimited.
+    pub bandwidth_limit_kbps: Option<u64>,
     pub keys: KeyModel,
+    /// Unknown keys seen while parsing (surfaced as doctor warnings,
+    /// never written back).
+    pub unknown_keys: Vec<String>,
+}
+
+pub const CONFIG_VERSION: u32 = 2;
+
+/// One validation/doctor finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigIssue {
+    pub severity: Severity,
+    pub field: String,
+    pub message: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+impl ConfigIssue {
+    fn error(field: &str, message: impl Into<String>) -> Self {
+        ConfigIssue { severity: Severity::Error, field: field.into(), message: message.into() }
+    }
+    fn warning(field: &str, message: impl Into<String>) -> Self {
+        ConfigIssue { severity: Severity::Warning, field: field.into(), message: message.into() }
+    }
 }
 
 impl Config {
     pub fn new(profile: Profile, device_name: impl Into<String>, store_dir: PathBuf) -> Self {
+        let d = profile.defaults();
         Config {
+            version: CONFIG_VERSION,
             profile,
             device_name: device_name.into(),
             sources: Vec::new(),
             store_dir,
             endpoint: None,
             bucket: None,
+            keep_snapshots: d.keep_snapshots,
+            verify_on_backup: d.verify_on_backup,
+            follow_symlinks: d.follow_symlinks,
+            bandwidth_limit_kbps: d.bandwidth_limit_kbps,
             keys: KeyModel::default(),
+            unknown_keys: Vec::new(),
         }
     }
 
-    /// Minimal TOML-subset serialisation (no external deps in Phase 1).
+    /// TOML-subset serialisation (still no external deps). Always
+    /// writes schema v2; unknown keys are dropped on save.
     pub fn to_toml(&self) -> String {
         let mut s = String::new();
+        s.push_str("# TinyBucket Backup config (schema v2). See docs/CONFIG.md\n");
+        s.push_str(&format!("version = {}\n", CONFIG_VERSION));
         s.push_str(&format!("profile = \"{}\"\n", self.profile.as_str()));
         s.push_str(&format!("device_name = \"{}\"\n", escape(&self.device_name)));
         s.push_str(&format!(
@@ -152,13 +241,19 @@ impl Config {
         if let Some(b) = &self.bucket {
             s.push_str(&format!("bucket = \"{}\"\n", escape(b)));
         }
-        s.push_str(&format!(
-            "escrow = \"{}\"\n",
-            match self.keys.escrow {
-                EscrowPolicy::None => "none",
-                EscrowPolicy::ServerEscrow => "server",
-            }
-        ));
+        s.push_str(&format!("keep_snapshots = {}\n", self.keep_snapshots));
+        s.push_str(&format!("verify_on_backup = {}\n", self.verify_on_backup));
+        s.push_str(&format!("follow_symlinks = {}\n", self.follow_symlinks));
+        if let Some(kbps) = self.bandwidth_limit_kbps {
+            s.push_str(&format!("bandwidth_limit_kbps = {kbps}\n"));
+        }
+        s.push_str(&format!("escrow = \"{}\"\n", self.keys.escrow.as_str()));
+        if let Some(r) = &self.keys.recovery_key_file {
+            s.push_str(&format!(
+                "recovery_key_file = \"{}\"\n",
+                escape(&r.display().to_string())
+            ));
+        }
         s.push_str("sources = [\n");
         for src in &self.sources {
             s.push_str(&format!("  \"{}\",\n", escape(&src.display().to_string())));
@@ -168,57 +263,345 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self> {
+        const KNOWN: &[&str] = &[
+            "version", "profile", "device_name", "store_dir", "endpoint", "bucket",
+            "keep_snapshots", "verify_on_backup", "follow_symlinks",
+            "bandwidth_limit_kbps", "escrow", "recovery_key_file", "sources",
+        ];
         let mut kv: BTreeMap<String, String> = BTreeMap::new();
+        let mut unknown_keys = Vec::new();
         let mut sources = Vec::new();
         let mut in_sources = false;
-        for line in text.lines() {
-            let line = line.trim();
+        for (lineno, raw) in text.lines().enumerate() {
+            let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if in_sources {
                 if line.starts_with(']') {
                     in_sources = false;
-                } else if let Some(v) = quoted(line) {
-                    sources.push(PathBuf::from(v));
+                } else {
+                    sources.extend(all_quoted(line).into_iter().map(PathBuf::from));
                 }
                 continue;
             }
-            if let Some((k, v)) = line.split_once('=') {
-                let (k, v) = (k.trim(), v.trim());
-                if k == "sources" {
-                    if v.starts_with('[') && !v.ends_with(']') {
-                        in_sources = true;
-                    } else if let Some(one) = quoted(v) {
-                        sources.push(PathBuf::from(one));
-                    }
-                } else if let Some(val) = quoted(v) {
-                    kv.insert(k.to_string(), val);
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(Error::InvalidConfig(format!(
+                    "line {}: expected key = value",
+                    lineno + 1
+                )));
+            };
+            let (k, v) = (k.trim(), strip_comment(v.trim()));
+            if !KNOWN.contains(&k) {
+                unknown_keys.push(k.to_string());
+                continue;
+            }
+            if k == "sources" {
+                if v.starts_with('[') && !v.ends_with(']') {
+                    in_sources = true;
+                    sources.extend(all_quoted(v).into_iter().map(PathBuf::from));
+                } else {
+                    sources.extend(all_quoted(v).into_iter().map(PathBuf::from));
                 }
+                continue;
+            }
+            if kv.insert(k.to_string(), v.to_string()).is_some() {
+                return Err(Error::InvalidConfig(format!("duplicate key '{k}'")));
             }
         }
-        let profile = Profile::parse(kv.get("profile").map(|s| s.as_str()).unwrap_or("personal"))?;
+        if in_sources {
+            return Err(Error::InvalidConfig("sources array not closed with ]".into()));
+        }
+        let get_str = |k: &str| kv.get(k).and_then(|v| quoted(v));
+        let version: u32 = match kv.get("version") {
+            Some(v) => v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("version must be a number, got '{v}'"))
+            })?,
+            None => 1, // Phase 1 files have no version key.
+        };
+        if version == 0 || version > CONFIG_VERSION {
+            return Err(Error::InvalidConfig(format!(
+                "unsupported config version {version} (supported: 1..={CONFIG_VERSION})"
+            )));
+        }
+        let profile = Profile::parse(get_str("profile").as_deref().unwrap_or("personal"))?;
         let mut cfg = Config::new(
             profile,
-            kv.get("device_name").cloned().unwrap_or_else(|| "device".into()),
+            get_str("device_name").unwrap_or_else(|| "device".into()),
             PathBuf::from(
-                kv.get("store_dir")
-                    .cloned()
+                get_str("store_dir")
                     .ok_or_else(|| Error::InvalidConfig("store_dir missing".into()))?,
             ),
         );
+        cfg.version = version;
         cfg.sources = sources;
-        cfg.endpoint = kv.get("endpoint").cloned();
-        cfg.bucket = kv.get("bucket").cloned();
-        cfg.keys.escrow = match kv.get("escrow").map(|s| s.as_str()) {
-            Some("server") => EscrowPolicy::ServerEscrow,
-            _ => EscrowPolicy::None,
-        };
+        cfg.endpoint = get_str("endpoint").filter(|s| !s.is_empty());
+        cfg.bucket = get_str("bucket").filter(|s| !s.is_empty());
+        if let Some(v) = kv.get("keep_snapshots") {
+            cfg.keep_snapshots = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("keep_snapshots must be a number, got '{v}'"))
+            })?;
+        }
+        if let Some(v) = kv.get("verify_on_backup") {
+            cfg.verify_on_backup = parse_bool("verify_on_backup", v)?;
+        }
+        if let Some(v) = kv.get("follow_symlinks") {
+            cfg.follow_symlinks = parse_bool("follow_symlinks", v)?;
+        }
+        if let Some(v) = kv.get("bandwidth_limit_kbps") {
+            cfg.bandwidth_limit_kbps = Some(v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("bandwidth_limit_kbps must be a number, got '{v}'"))
+            })?);
+        }
+        if let Some(v) = get_str("escrow") {
+            cfg.keys.escrow = EscrowPolicy::parse(&v)?;
+        }
+        cfg.keys.recovery_key_file = get_str("recovery_key_file").map(PathBuf::from);
+        cfg.unknown_keys = unknown_keys;
         Ok(cfg)
     }
 
+    /// Apply `TB_BACKUP_*` environment overrides. Returns the names of
+    /// variables that were applied, in a stable order. Supported:
+    /// PROFILE, DEVICE_NAME, STORE_DIR, ENDPOINT, BUCKET, ESCROW,
+    /// KEEP_SNAPSHOTS, VERIFY_ON_BACKUP, FOLLOW_SYMLINKS,
+    /// BANDWIDTH_LIMIT_KBPS, SOURCES (OS path-list separated).
+    pub fn apply_env_overrides(&mut self) -> Result<Vec<String>> {
+        self.apply_env_overrides_from(std::env::vars())
+    }
+
+    pub fn apply_env_overrides_from<I: IntoIterator<Item = (String, String)>>(
+        &mut self,
+        vars: I,
+    ) -> Result<Vec<String>> {
+        let map: BTreeMap<String, String> = vars.into_iter().collect();
+        let mut applied = Vec::new();
+        let mut take = |name: &str| -> Option<String> {
+            map.get(name).filter(|v| !v.is_empty()).cloned().inspect(|_| {
+                applied.push(name.to_string());
+            })
+        };
+        if let Some(v) = take("TB_BACKUP_PROFILE") {
+            self.profile = Profile::parse(&v)?;
+        }
+        if let Some(v) = take("TB_BACKUP_DEVICE_NAME") {
+            self.device_name = v;
+        }
+        if let Some(v) = take("TB_BACKUP_STORE_DIR") {
+            self.store_dir = PathBuf::from(v);
+        }
+        if let Some(v) = take("TB_BACKUP_ENDPOINT") {
+            self.endpoint = Some(v);
+        }
+        if let Some(v) = take("TB_BACKUP_BUCKET") {
+            self.bucket = Some(v);
+        }
+        if let Some(v) = take("TB_BACKUP_ESCROW") {
+            self.keys.escrow = EscrowPolicy::parse(&v)?;
+        }
+        if let Some(v) = take("TB_BACKUP_KEEP_SNAPSHOTS") {
+            self.keep_snapshots = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("TB_BACKUP_KEEP_SNAPSHOTS must be a number, got '{v}'"))
+            })?;
+        }
+        if let Some(v) = take("TB_BACKUP_VERIFY_ON_BACKUP") {
+            self.verify_on_backup = parse_bool("TB_BACKUP_VERIFY_ON_BACKUP", &v)?;
+        }
+        if let Some(v) = take("TB_BACKUP_FOLLOW_SYMLINKS") {
+            self.follow_symlinks = parse_bool("TB_BACKUP_FOLLOW_SYMLINKS", &v)?;
+        }
+        if let Some(v) = take("TB_BACKUP_BANDWIDTH_LIMIT_KBPS") {
+            self.bandwidth_limit_kbps = Some(v.parse().map_err(|_| {
+                Error::InvalidConfig(format!(
+                    "TB_BACKUP_BANDWIDTH_LIMIT_KBPS must be a number, got '{v}'"
+                ))
+            })?);
+        }
+        if let Some(v) = take("TB_BACKUP_SOURCES") {
+            self.sources = std::env::split_paths(&v).collect();
+        }
+        Ok(applied)
+    }
+
+    /// Pure validation (no filesystem access). Doctor adds FS checks.
+    pub fn validate(&self) -> Vec<ConfigIssue> {
+        let mut issues = Vec::new();
+        if self.version == 0 || self.version > CONFIG_VERSION {
+            issues.push(ConfigIssue::error(
+                "version",
+                format!("unsupported version {} (supported 1..={CONFIG_VERSION})", self.version),
+            ));
+        } else if self.version < CONFIG_VERSION {
+            issues.push(ConfigIssue::warning(
+                "version",
+                format!("config is v{}; saving will upgrade it to v{CONFIG_VERSION}", self.version),
+            ));
+        }
+        let name = self.device_name.trim();
+        if name.is_empty() {
+            issues.push(ConfigIssue::error("device_name", "must not be empty"));
+        } else if name.chars().count() > 64 {
+            issues.push(ConfigIssue::error("device_name", "must be 64 characters or fewer"));
+        } else if !name.chars().all(|c| c.is_alphanumeric() || "-_. ".contains(c)) {
+            issues.push(ConfigIssue::warning(
+                "device_name",
+                "contains characters outside letters/digits/-_. and space",
+            ));
+        }
+        if self.store_dir.as_os_str().is_empty() {
+            issues.push(ConfigIssue::error("store_dir", "must not be empty"));
+        }
+        if self.keep_snapshots == 0 || self.keep_snapshots > 10_000 {
+            issues.push(ConfigIssue::error(
+                "keep_snapshots",
+                "must be between 1 and 10000",
+            ));
+        }
+        if self.bandwidth_limit_kbps == Some(0) {
+            issues.push(ConfigIssue::error(
+                "bandwidth_limit_kbps",
+                "must be at least 1, or omitted for unlimited",
+            ));
+        }
+        if let Some(endpoint) = &self.endpoint {
+            if !valid_endpoint(endpoint) {
+                issues.push(ConfigIssue::error(
+                    "endpoint",
+                    format!("'{endpoint}' is not an http(s) URL with a host"),
+                ));
+            } else if endpoint.starts_with("http://") {
+                issues.push(ConfigIssue::warning(
+                    "endpoint",
+                    "plain http endpoint; prefer https outside a trusted LAN",
+                ));
+            }
+        }
+        if let Some(bucket) = &self.bucket {
+            if !valid_bucket(bucket) {
+                issues.push(ConfigIssue::error(
+                    "bucket",
+                    "must be 3-63 chars of lowercase letters, digits and hyphens, starting/ending alphanumeric",
+                ));
+            }
+        }
+        if self.keys.escrow == EscrowPolicy::ServerEscrow
+            && (self.endpoint.is_none() || self.bucket.is_none())
+        {
+            issues.push(ConfigIssue::warning(
+                "escrow",
+                "server escrow selected but endpoint/bucket not set yet",
+            ));
+        }
+        let mut seen: Vec<&PathBuf> = Vec::new();
+        for src in &self.sources {
+            if seen.contains(&src) {
+                issues.push(ConfigIssue::warning(
+                    "sources",
+                    format!("duplicate source {}", src.display()),
+                ));
+            }
+            seen.push(src);
+            if paths_overlap(src, &self.store_dir) {
+                issues.push(ConfigIssue::error(
+                    "sources",
+                    format!(
+                        "source {} overlaps store_dir {} (backup would copy itself)",
+                        src.display(),
+                        self.store_dir.display()
+                    ),
+                ));
+            }
+        }
+        if self.sources.is_empty() {
+            issues.push(ConfigIssue::warning(
+                "sources",
+                "no sources configured; backup needs --source",
+            ));
+        }
+        for key in &self.unknown_keys {
+            issues.push(ConfigIssue::warning(
+                key,
+                "unknown config key (ignored; dropped on save)",
+            ));
+        }
+        issues
+    }
+
+    pub fn has_errors(issues: &[ConfigIssue]) -> bool {
+        issues.iter().any(|i| i.severity == Severity::Error)
+    }
+
+    /// Validation plus filesystem checks for `tb-backup doctor`.
+    /// Read-only: creates and writes nothing.
+    pub fn doctor(&self) -> Vec<ConfigIssue> {
+        let mut issues = self.validate();
+        for src in &self.sources {
+            if !src.exists() {
+                issues.push(ConfigIssue::error(
+                    "sources",
+                    format!("source {} does not exist", src.display()),
+                ));
+            } else if !src.is_dir() {
+                issues.push(ConfigIssue::warning(
+                    "sources",
+                    format!("source {} is not a directory", src.display()),
+                ));
+            }
+        }
+        if self.store_dir.exists() {
+            if !self.store_dir.is_dir() {
+                issues.push(ConfigIssue::error(
+                    "store_dir",
+                    format!("{} exists but is not a directory", self.store_dir.display()),
+                ));
+            } else if fs::metadata(&self.store_dir)
+                .map(|m| m.permissions().readonly())
+                .unwrap_or(false)
+            {
+                issues.push(ConfigIssue::error(
+                    "store_dir",
+                    format!("{} is read-only", self.store_dir.display()),
+                ));
+            }
+        } else {
+            issues.push(ConfigIssue::warning(
+                "store_dir",
+                format!(
+                    "{} does not exist yet (init/backup will create it)",
+                    self.store_dir.display()
+                ),
+            ));
+            if let Some(parent) = self.store_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if !parent.exists() {
+                    issues.push(ConfigIssue::warning(
+                        "store_dir",
+                        format!("parent {} does not exist yet", parent.display()),
+                    ));
+                }
+            }
+        }
+        if let Some(r) = &self.keys.recovery_key_file {
+            if !r.exists() {
+                issues.push(ConfigIssue::warning(
+                    "recovery_key_file",
+                    format!("{} does not exist yet (generated in Phase 23)", r.display()),
+                ));
+            }
+        }
+        issues
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        let issues = self.validate();
+        if Self::has_errors(&issues) {
+            let msgs: Vec<String> = issues
+                .iter()
+                .filter(|i| i.severity == Severity::Error)
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect();
+            return Err(Error::InvalidConfig(msgs.join("; ")));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, self.to_toml())?;
@@ -230,7 +613,13 @@ impl Config {
             .map_err(|_| Error::NotFound(format!("config {}", path.display())))?;
         Self::from_toml(&text)
     }
-}
+
+    /// Load then apply TB_BACKUP_* env overrides.
+    pub fn load_with_env(path: &Path) -> Result<(Self, Vec<String>)> {
+        let mut cfg = Self::load(path)?;
+        let applied = cfg.apply_env_overrides()?;
+        Ok((cfg, applied))
+    }}
 
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
@@ -242,6 +631,80 @@ fn quoted(s: &str) -> Option<String> {
         return Some(String::new());
     }
     Some(s[start..end].replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+
+fn parse_bool(field: &str, v: &str) -> Result<bool> {
+    match v.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" | "on" => Ok(true),
+        "false" | "no" | "0" | "off" => Ok(false),
+        other => Err(Error::InvalidConfig(format!(
+            "{field} must be true/false, got '{other}'"
+        ))),
+    }
+}
+
+fn strip_comment(v: &str) -> &str {
+    // Only strip " #..." outside quotes (simple subset parser).
+    let mut in_quotes = false;
+    let bytes = v.as_bytes();
+    for i in 0..bytes.len() {
+        match bytes[i] {
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes && (i == 0 || bytes[i - 1] == b' ') => {
+                return v[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+fn all_quoted(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        // Find closing quote honouring \" escapes.
+        let mut end = None;
+        let mut chars = after.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if c == '"' {
+                end = Some(i);
+                break;
+            }
+        }
+        let Some(end) = end else { break };
+        out.push(after[..end].replace("\\\"", "\"").replace("\\\\", "\\"));
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn valid_endpoint(s: &str) -> bool {
+    let rest = match s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+        && host.chars().all(|c| c.is_alphanumeric() || "-.".contains(c))
+        && !host.starts_with(['-', '.'])
+        && !host.ends_with(['-', '.'])
+}
+
+fn valid_bucket(s: &str) -> bool {
+    (3..=63).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && s.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && s.chars().last().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    // Lexical overlap (no canonicalisation: paths may not exist yet).
+    a == b || a.starts_with(b) || b.starts_with(a)
 }
 
 // ---------- Snapshots & store trait ----------
