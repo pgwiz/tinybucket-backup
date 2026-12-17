@@ -758,9 +758,16 @@ impl DeviceId {
     pub fn generate() -> Self {
         let mut bytes = [0u8; 16];
         if !fill_os_random(&mut bytes) {
-            let mut state = (now_unix() as u128) << 64
-                | (std::process::id() as u128) << 32
-                | (&bytes as *const _ as usize as u128);
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut state = nanos
+                ^ ((std::process::id() as u128) << 64)
+                ^ ((COUNTER.fetch_add(1, Ordering::Relaxed) as u128) << 96)
+                ^ (&bytes as *const _ as usize as u128);
             for b in bytes.iter_mut() {
                 // xorshift128-style mixing; uniqueness aid, not crypto.
                 state ^= state << 13;
