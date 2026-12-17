@@ -9,7 +9,7 @@ documentation-only. Phases are sequential unless a milestone note says
 otherwise; each phase ends with `cargo test --workspace` green and a
 changelog entry.
 
-Status: Phases 1-2 done (scaffold + local store; config v2 + doctor). TinyBucket S3
+Status: Phases 1-3 done (scaffold + local store; config v2 + doctor; device identity/registry). TinyBucket S3
 upload is stubbed behind the `SnapshotStore` trait until Phases 11-15;
 encryption is modelled but not implemented until Phases 21-30 — do not
 use early builds for sensitive data.

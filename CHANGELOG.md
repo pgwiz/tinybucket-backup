@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased — Phase 2
+## Unreleased — Phase 3
+- Device identity: `tbdev-…` IDs generated at init, stored in config,
+  carried in snapshot manifests; `devices.toml` registry in the store.
+- Rename (ID kept, history recorded) and revoke (terminal, record
+  retained) model; `tb-backup device show|ensure|list|rename|revoke|register`.
+- docs/DEVICE.md; 6 new device tests (17 total).
+
+## Phase 2
 - Config schema v2: validation, `TB_BACKUP_*` env overrides, per-profile
   defaults (server keep 30 / personal keep 90), unknown-key warnings,
   duplicate-key and unsupported-version errors; v1 files load and upgrade.
