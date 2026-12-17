@@ -9,10 +9,16 @@ documentation-only. Phases are sequential unless a milestone note says
 otherwise; each phase ends with `cargo test --workspace` green and a
 changelog entry.
 
-Status: Phases 1-3 done (scaffold + local store; config v2 + doctor; device identity/registry). TinyBucket S3
-upload is stubbed behind the `SnapshotStore` trait until Phases 11-15;
-encryption is modelled but not implemented until Phases 21-30 — do not
-use early builds for sensitive data.
+Status: Phases 1-7 and 11-13 done (scaffold + local store; config v2 +
+doctor; device identity/registry; gear CDC + chunk index; SHA-256
+content addressing + verify; dedup chunk store + refcount/GC;
+DEFLATE compression with level config + ratio; TinyBucket S3 SigV4
+client + health, push with resume/dedup-skip, remote list/pull/
+restore). Phase 7 uses DEFLATE (`flate2`) rather than zstd for a
+pure-Rust dependency tree; codec is recorded per chunk so zstd can be
+added later without breaking stored data. Phases 8-10 and 14-20 are
+next in their tracks. Encryption is modelled but not implemented
+until Phases 21-30 — do not use early builds for sensitive data.
 
 ## Foundation (1-10)
 

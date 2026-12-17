@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use tinybucket_backup_core::{scan_snapshot, Config, LocalStore, Profile, SnapshotStore};
 
 fn tempdir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("tb-backup-test-{name}-{}", std::process::id()));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tb-backup-test-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

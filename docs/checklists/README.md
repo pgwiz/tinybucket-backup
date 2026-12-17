@@ -1,0 +1,64 @@
+# Phase checklists
+
+One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1–7 and 11–13 done, Android mobile shell (45/46) partial-early.
+
+- ✅ [Phase 01](phase-01.md) — Workspace scaffold: core+CLI crates, profiles, hybrid key model, local snapshot store, tests, CI
+- ✅ [Phase 02](phase-02.md) — Config file v2: validation, env overrides, per-profile defaults, config doctor command
+- ✅ [Phase 03](phase-03.md) — Device identity: device ID generation/storage, device registry types, rename/revoke model
+- ✅ [Phase 04](phase-04.md) — Content-defined chunking prototype with benchmarks and chunk index format
+- ✅ [Phase 05](phase-05.md) — SHA-256 content addressing replacing placeholder hash; integrity verify command
+- ✅ [Phase 06](phase-06.md) — Deduplication: chunk store, reference counting, GC dry-run
+- ✅ [Phase 07](phase-07.md) — Compression: zstd chunk compression with level config and ratio reporting
+- ⬜ [Phase 08](phase-08.md) — Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
+- ⬜ [Phase 09](phase-09.md) — Exclude/include rules: glob patterns, .tbignore, per-profile presets
+- ⬜ [Phase 10](phase-10.md) — Restore v2: selective restore, point-in-time listing, overwrite safety prompts
+- ✅ [Phase 11](phase-11.md) — TinyBucket S3 client: SigV4 signing, endpoint/bucket config, health check
+- ✅ [Phase 12](phase-12.md) — Remote snapshot upload: manifest + chunks, resume on failure
+- ✅ [Phase 13](phase-13.md) — Remote list/restore: download chunks, verify hashes, selective restore
+- ⬜ [Phase 14](phase-14.md) — Multipart upload for large chunks with part retry
+- ⬜ [Phase 15](phase-15.md) — Bandwidth limits, concurrency controls, progress reporting
+- ⬜ [Phase 16](phase-16.md) — Remote dedup check: skip chunks already present server-side
+- ⬜ [Phase 17](phase-17.md) — Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
+- ⬜ [Phase 18](phase-18.md) — Server profile: pre/post backup hooks, database dump integration points
+- ⬜ [Phase 19](phase-19.md) — Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
+- ⬜ [Phase 20](phase-20.md) — Scheduled backups: systemd timer / Task Scheduler / launchd generators
+- ⬜ [Phase 21](phase-21.md) — Argon2id passphrase KDF with parameter tuning and test vectors
+- ⬜ [Phase 22](phase-22.md) — AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
+- ⬜ [Phase 23](phase-23.md) — Recovery key file generation, import, and restore-from-recovery flow
+- ⬜ [Phase 24](phase-24.md) — Key wrapping: per-device keys wrapped by passphrase/recovery/escrow keys
+- ⬜ [Phase 25](phase-25.md) — Optional server escrow: escrow enrolment, retrieval, audit events
+- ⬜ [Phase 26](phase-26.md) — Key rotation: re-wrap without re-uploading chunks
+- ⬜ [Phase 27](phase-27.md) — Passphrase change and recovery-key regeneration flows
+- ⬜ [Phase 28](phase-28.md) — Encrypted manifest option and metadata leakage review
+- ⬜ [Phase 29](phase-29.md) — Threat model document and external crypto design review checklist
+- ⬜ [Phase 30](phase-30.md) — Restore drill command: verify a snapshot end-to-end without writing files
+- ⬜ [Phase 31](phase-31.md) — Integrity scrubber: scheduled chunk verification, corruption reporting
+- ⬜ [Phase 32](phase-32.md) — Self-update: signed release check and update command
+- ⬜ [Phase 33](phase-33.md) — Structured logging, log rotation, verbose/quiet modes
+- ⬜ [Phase 34](phase-34.md) — Metrics/status JSON output for monitoring integration
+- ⬜ [Phase 35](phase-35.md) — Notifications: webhook on success/failure, email via TinyBucket relay
+- ⬜ [Phase 36](phase-36.md) — Watch mode: filesystem-change triggered incremental backup
+- ⬜ [Phase 37](phase-37.md) — Open-file handling: VSS on Windows, snapshot hooks on Linux
+- ⬜ [Phase 38](phase-38.md) — Large-file streaming and memory-bounded operation tests
+- ⬜ [Phase 39](phase-39.md) — Crash recovery: journal, incomplete snapshot cleanup, lock files
+- ⬜ [Phase 40](phase-40.md) — Performance suite: throughput/memory benchmarks in CI
+- ⬜ [Phase 41](phase-41.md) — Release pipeline: cross-compile matrix, GitHub Releases, checksums/signing
+- ⬜ [Phase 42](phase-42.md) — Installers: Linux packages, Windows MSI/zip, macOS pkg, one-line install
+- ⬜ [Phase 43](phase-43.md) — Desktop GUI shell (Tauri): status, snapshots, restore browser over core
+- ⬜ [Phase 44](phase-44.md) — Desktop tray/background service integration
+- 🟡 [Phase 45](phase-45.md) — Android shell: core via JNI/UniFFI, photo/document backup, WorkManager scheduling
+- 🟡 [Phase 46](phase-46.md) — Android restore and share-sheet export
+- ⬜ [Phase 47](phase-47.md) — iOS shell: core integration, Files/photos backup within platform limits
+- ⬜ [Phase 48](phase-48.md) — iOS restore flow and background-task handling
+- ⬜ [Phase 49](phase-49.md) — Localisation framework and first translations
+- ⬜ [Phase 50](phase-50.md) — Accessibility and UX polish pass across shells
+- ⬜ [Phase 51](phase-51.md) — External tiers: replicate encrypted chunks to Google Drive/Dropbox/Telegram via TinyBucket
+- ⬜ [Phase 52](phase-52.md) — Multi-device dashboard integration with TinyBucket web UI
+- ⬜ [Phase 53](phase-53.md) — Shared/team backup sets with per-member keys
+- ⬜ [Phase 54](phase-54.md) — Policy engine: admin-set retention/escrow/schedule per device group
+- ⬜ [Phase 55](phase-55.md) — Audit log export and compliance reporting
+- ⬜ [Phase 56](phase-56.md) — Backup verification certificates: signed restore-drill reports
+- ⬜ [Phase 57](phase-57.md) — Plugin API for custom sources (databases, VMs, containers)
+- ⬜ [Phase 58](phase-58.md) — Container/VM image backup source plugin
+- ⬜ [Phase 59](phase-59.md) — Disaster-recovery runbook generator per profile
+- ⬜ [Phase 60](phase-60.md) — v1.0 hardening: security audit fixes, docs, migration guarantees, LTS policy
