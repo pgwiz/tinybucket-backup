@@ -1,0 +1,13 @@
+[package]
+name = "tinybucket-backup-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TinyBucket Backup command line interface"
+
+[[bin]]
+name = "tb-backup"
+path = "src/main.rs"
+
+[dependencies]
+tinybucket-backup-core = { path = "../core" }
