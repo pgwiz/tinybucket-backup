@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — Phases 21-30 encryption + Android encryption toggle
+- Phase 21: Argon2id passphrase KDF (64 MiB/t=3/p=1, stored params,
+  bounds-checked) with regression test vector.
+- Phase 22: XChaCha20-Poly1305 chunk encryption (`TBE1` blobs,
+  random nonces, AAD-bound), keyed HMAC content addressing (dedup
+  preserved, no known-plaintext confirmation), compress-then-encrypt.
+- Phases 23-24: recovery key file (checksummed, 0600) and vault-key
+  wrapping into passphrase/recovery/escrow slots (`keys.toml`,
+  synced to remote `keys/keys.toml`); HKDF subkeys.
+- Phase 25: optional server-escrow model — enrol/retrieve/remove +
+  audit log, local/mock package only (no live upload yet).
+- Phases 26-27: key-generation rotation (no re-upload) and
+  passphrase change / recovery regeneration (re-wrap only).
+- Phase 28: encrypted manifest envelope (format 3) + keyed file hashes.
+- Phase 29: docs/THREAT-MODEL.md + external review checklist
+  (external audit still pending).
+- Phase 30: `tb-backup drill` restore verification without writes;
+  restore pre-verifies before writing.
+- CLI: `init --encrypt`, `keys init|status|change-passphrase|
+  regen-recovery|rotate|escrow-enrol|escrow-remove|audit`, `drill`.
+  Passphrase env/file only, rejected in config. Encryption opt-in;
+  mixed plaintext/encrypted stores supported.
+- Android: encryption toggle/status, AES-256-GCM + PBKDF2 interim
+  mobile format (`.tbm`, passphrase never stored, daily job fails
+  closed), plaintext-upload confirmation, friendly errors.
+- Deps: argon2, chacha20poly1305, getrandom, zeroize.
+
 ## Unreleased — Phases 4-7 + 11-13
 - Phase 4: gear-hash content-defined chunking (min/avg/max config,
   chunk index format in manifest v2), `chunk_bench` example

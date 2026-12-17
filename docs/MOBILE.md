@@ -18,15 +18,27 @@ no third-party dependencies) in [`android/`](../android/). Package
    followed by a JSON manifest at
    `devices/<device>/manifests/<timestamp>-manifest.json` listing key,
    name, size, SHA-256 and content type per file.
-5. **List my backups** — `ListObjectsV2` under `devices/<device>/files/`;
-   tap an entry to select it.
-6. **Download selected** — restores to `Downloads/TinyBucketBackup/`
+5. **Encryption toggle + status** — switch in section 2 with a clear
+   ON/OFF status line. ON: each file is AES-256-GCM encrypted on-phone
+   (PBKDF2-HMAC-SHA256, 210k iterations, per-file salt/IV, `.tbm`
+   suffix) before upload; passphrase is entered per backup/download
+   and **never stored**. OFF: a confirmation dialog warns before any
+   plaintext upload.
+6. **List my backups** — `ListObjectsV2` under `devices/<device>/files/`;
+   encrypted entries are labelled `[encrypted]`; tap to select.
+7. **Download selected** — restores to `Downloads/TinyBucketBackup/`
    (MediaStore on Android 10+, app-specific Downloads dir below that),
-   stripping the `<timestamp>-` prefix from the restored name.
-7. **Daily backup** — a persisted `JobScheduler` periodic job (~24 h,
+   stripping the `<timestamp>-` prefix (and `.tbm`, decrypting via a
+   temp file so the GCM tag verifies before publishing).
+8. **Daily backup** — a persisted `JobScheduler` periodic job (~24 h,
    requires network) re-backs-up the last picked files and posts a
    notification; if nothing is configured/picked it posts a reminder
-   instead. Survives reboot (`RECEIVE_BOOT_COMPLETED`).
+   instead. With encryption ON it **fails closed**: the passphrase is
+   not stored, so it reminds you to open the app rather than upload
+   plaintext. Survives reboot (`RECEIVE_BOOT_COMPLETED`).
+9. **Friendly errors** — auth (401/403), missing bucket/file (404),
+   server (5xx), DNS/timeout/refused/TLS and wrong-passphrase errors
+   are mapped to short actionable messages.
 
 S3 access is path-style with AWS Signature Version 4 (signed payload hash),
 which suits TinyBucket/MinIO-style endpoints. `http://` endpoints are
@@ -35,9 +47,13 @@ allowed for LAN/self-hosted setups (`usesCleartextTraffic`); prefer
 
 ## Security notes / honest limitations
 
-- **No client-side encryption yet.** Files are uploaded as-is, matching the
-  Rust core's current phase (encryption is planned for Phases 21–30). Use a
-  private bucket.
+- **Interim mobile encryption format.** Android uses AES-256-GCM +
+  PBKDF2 (platform crypto, no third-party deps), which is **not yet
+  interoperable** with the Rust core vault format (Argon2id +
+  XChaCha20-Poly1305). Unifying them is Phase 45 (core via
+  JNI/UniFFI). Object *names* are still visible in the bucket even
+  when contents are encrypted. Lose the passphrase = lose encrypted
+  backups (no recovery key on mobile yet).
 - The secret key is stored unencrypted in app-private preferences
   (`allowBackup=false`, so it is excluded from Android cloud backup). Use a
   dedicated, bucket-scoped, revocable key and a screen lock.
@@ -80,5 +96,7 @@ copy the APK to the phone and open it (allow installs from that source).
 - `.../S3Client.java` — SigV4 path-style S3 client (HEAD/LIST/PUT/GET).
 - `.../BackupEngine.java` — spool, hash, upload, manifest (shared by UI + job).
 - `.../BackupJobService.java` — daily periodic backup/reminder job.
+- `.../Crypto.java` — AES-256-GCM + PBKDF2 file encryption (TBM1).
+- `.../Errors.java` — friendly error mapping.
 - `android/build-apk.sh` — reproducible manual build; `.build/` and the
   debug keystore are gitignored.

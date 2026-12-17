@@ -63,7 +63,7 @@ public class BackupJobService extends JobService {
             } catch (Exception e) {
                 retry = true;
                 notifyUser("TinyBucket backup failed",
-                        String.valueOf(e.getMessage()) + " - will retry.");
+                        Errors.friendly(e) + " Will retry.");
             }
             jobFinished(params, retry);
         }, "tb-periodic-backup");
@@ -90,6 +90,14 @@ public class BackupJobService extends JobService {
                     !s3.isConfigured()
                             ? "Open the app and finish setting up your TinyBucket connection."
                             : "No files picked yet - open the app and pick files/photos to back up.");
+            return;
+        }
+        if (p.getBoolean(S3Client.K_ENCRYPTION, false)) {
+            // Passphrase is never stored, so background encrypted backup
+            // cannot unlock. Fail closed: remind, never upload plaintext.
+            notifyUser("TinyBucket encrypted backup needs you",
+                    "Encryption is ON and the passphrase is not stored on the phone. "
+                            + "Open the app and tap Back up now to run the encrypted backup.");
             return;
         }
         List<BackupEngine.Entry> done = BackupEngine.backupUris(this, s3, uris, null);

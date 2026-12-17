@@ -43,6 +43,7 @@ public final class S3Client {
     public static final String K_DEVICE = "device_name";
     public static final String K_REGION = "region";
     public static final String K_URIS = "picked_uris";
+    public static final String K_ENCRYPTION = "encryption_enabled";
 
     private static final String EMPTY_SHA256 =
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

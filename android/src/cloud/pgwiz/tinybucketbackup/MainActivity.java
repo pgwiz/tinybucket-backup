@@ -2,6 +2,7 @@ package cloud.pgwiz.tinybucketbackup;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -22,6 +23,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -55,8 +57,9 @@ public class MainActivity extends Activity {
     private S3Client.S3Object selected;
 
     private EditText endpointField, bucketField, accessField, secretField,
-            deviceField, regionField;
-    private TextView statusView, pickedView, logView;
+            deviceField, regionField, passphraseField;
+    private Switch encryptionSwitch;
+    private TextView statusView, pickedView, logView, encryptionStatusView;
     private LinearLayout listContainer;
     private Button backupButton, downloadButton, scheduleButton;
 
@@ -68,6 +71,7 @@ public class MainActivity extends Activity {
         restorePicked();
         refreshPickedLabel();
         refreshScheduleLabel();
+        refreshEncryptionLabel();
         log("Ready. Configure your TinyBucket endpoint, save, then test the connection.");
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -136,7 +140,28 @@ public class MainActivity extends Activity {
         statusView.setPadding(0, dp(8), 0, 0);
         body.addView(statusView);
 
-        body.addView(section("2. Pick & back up"));
+        body.addView(section("2. Encryption"));
+        encryptionSwitch = new Switch(this);
+        encryptionSwitch.setText("Encrypt backups on this phone before upload");
+        encryptionSwitch.setTextColor(INK);
+        encryptionSwitch.setOnCheckedChangeListener((v, checked) -> {
+            saveConfig();
+            refreshEncryptionLabel();
+            log(checked
+                    ? "Encryption ON: files are AES-256-GCM encrypted with your passphrase before upload. "
+                            + "The passphrase is never stored - you will enter it for each backup/download, "
+                            + "and daily background backup will remind you instead of uploading."
+                    : "Encryption OFF: files upload as-is. Anyone with bucket access can read them.");
+        });
+        body.addView(encryptionSwitch);
+        passphraseField = field(body, "Encryption passphrase (never stored)",
+                "min 8 characters; needed to back up / restore encrypted files");
+        passphraseField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        encryptionStatusView = text("", 13, BLUE_DARK, true);
+        encryptionStatusView.setPadding(0, dp(6), 0, 0);
+        body.addView(encryptionStatusView);
+
+        body.addView(section("3. Pick & back up"));
         pickedView = text("No files picked yet.", 13, INK, false);
         body.addView(pickedView);
         LinearLayout row2 = row(body);
@@ -149,7 +174,7 @@ public class MainActivity extends Activity {
         scheduleButton = button(row3, "Enable daily backup", false);
         scheduleButton.setOnClickListener(v -> toggleSchedule());
 
-        body.addView(section("3. Backups on server"));
+        body.addView(section("4. Backups on server"));
         LinearLayout row4 = row(body);
         Button list = button(row4, "List my backups", false);
         list.setOnClickListener(v -> listBackups());
@@ -171,8 +196,10 @@ public class MainActivity extends Activity {
         TextView footer = text(
                 "Objects are stored as devices/<device>/files/<timestamp>-<name> with a JSON "
                         + "manifest under devices/<device>/manifests/. Downloads go to "
-                        + "Downloads/TinyBucketBackup. This build does not encrypt files "
-                        + "client-side yet - use a private bucket.",
+                        + "Downloads/TinyBucketBackup. With encryption ON, files are "
+                        + "AES-256-GCM encrypted on-phone (.tbm) before upload; without it, "
+                        + "use a private bucket. If you lose the passphrase, encrypted "
+                        + "backups cannot be restored.",
                 11, Color.GRAY, false);
         footer.setPadding(0, dp(16), 0, 0);
         body.addView(footer);
@@ -263,6 +290,9 @@ public class MainActivity extends Activity {
         secretField.setText(p.getString(S3Client.K_SECRET, ""));
         deviceField.setText(p.getString(S3Client.K_DEVICE, ""));
         regionField.setText(p.getString(S3Client.K_REGION, "us-east-1"));
+        if (encryptionSwitch != null) {
+            encryptionSwitch.setChecked(p.getBoolean(S3Client.K_ENCRYPTION, false));
+        }
     }
 
     private void saveConfig() {
@@ -273,7 +303,10 @@ public class MainActivity extends Activity {
                 .putString(S3Client.K_SECRET, secretField.getText().toString().trim())
                 .putString(S3Client.K_DEVICE, deviceField.getText().toString().trim())
                 .putString(S3Client.K_REGION, regionField.getText().toString().trim())
+                .putBoolean(S3Client.K_ENCRYPTION,
+                        encryptionSwitch != null && encryptionSwitch.isChecked())
                 .apply();
+        refreshEncryptionLabel();
     }
 
     private S3Client clientOrWarn() {
@@ -301,7 +334,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> { status(result); log(result); });
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    status("Connection failed: " + e.getMessage());
+                    status("Connection failed: " + Errors.friendly(e));
                     log("Test failed: " + e);
                 });
             }
@@ -344,6 +377,25 @@ public class MainActivity extends Activity {
         log("Picked " + uris.size() + " file(s); " + picked.size() + " queued for backup.");
     }
 
+    private void refreshEncryptionLabel() {
+        if (encryptionStatusView == null || encryptionSwitch == null) return;
+        encryptionStatusView.setText(encryptionSwitch.isChecked()
+                ? "Encryption: ON (AES-256-GCM, passphrase not stored)"
+                : "Encryption: OFF (files upload readable - private bucket only)");
+    }
+
+    private char[] passphraseOrWarn(String action) {
+        String pass = passphraseField.getText().toString();
+        if (pass.length() < 8) {
+            String msg = "Enter the encryption passphrase (min 8 characters) to " + action + ".";
+            status(msg);
+            log(msg);
+            toast(msg);
+            return null;
+        }
+        return pass.toCharArray();
+    }
+
     private void backupNow() {
         S3Client s3 = clientOrWarn();
         if (s3 == null) return;
@@ -352,24 +404,45 @@ public class MainActivity extends Activity {
             log("Nothing to back up - pick files/photos first.");
             return;
         }
+        if (!encryptionSwitch.isChecked()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Upload without encryption?")
+                    .setMessage("Encryption is OFF. Files will be readable by anyone with "
+                            + "access to the bucket. Turn encryption ON in section 2, or continue "
+                            + "only if this is a private bucket you trust.")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Upload unencrypted", (d, w) -> startBackup(s3, false, null))
+                    .show();
+            return;
+        }
+        char[] passphrase = passphraseOrWarn("back up encrypted");
+        if (passphrase == null) return;
+        startBackup(s3, true, passphrase);
+    }
+
+    private void startBackup(S3Client s3, boolean encrypt, char[] passphrase) {
         List<Uri> snapshot = new ArrayList<>(picked);
         backupButton.setEnabled(false);
         status("Backing up " + snapshot.size() + " file(s)...");
         io.execute(() -> {
             try {
                 List<BackupEngine.Entry> done = BackupEngine.backupUris(
-                        this, s3, snapshot, line -> runOnUiThread(() -> log(line)));
+                        this, s3, snapshot, line -> runOnUiThread(() -> log(line)),
+                        encrypt, passphrase);
                 runOnUiThread(() -> {
                     backupButton.setEnabled(true);
-                    status("Backup complete: " + done.size() + " file(s) uploaded.");
+                    status("Backup complete: " + done.size() + " file(s) uploaded"
+                            + (encrypt ? " (encrypted)." : " (NOT encrypted)."));
                     log("Backup complete.");
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     backupButton.setEnabled(true);
-                    status("Backup failed: " + e.getMessage());
+                    status("Backup failed: " + Errors.friendly(e));
                     log("Backup failed: " + e);
                 });
+            } finally {
+                if (passphrase != null) java.util.Arrays.fill(passphrase, '\0');
             }
         });
     }
@@ -385,7 +458,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> showList(objects));
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    status("List failed: " + e.getMessage());
+                    status("List failed: " + Errors.friendly(e));
                     log("List failed: " + e);
                 });
             }
@@ -404,8 +477,9 @@ public class MainActivity extends Activity {
         }
         status(objects.size() + " backup file(s). Tap one, then Download selected.");
         for (S3Client.S3Object obj : objects) {
-            TextView row = text(obj.displayName() + "\n"
-                    + BackupEngine.humanSize(obj.size)
+            TextView row = text(obj.displayName()
+                    + (Crypto.isEncryptedName(obj.displayName()) ? "  [encrypted]" : "")
+                    + "\n" + BackupEngine.humanSize(obj.size)
                     + (obj.lastModified.isEmpty() ? "" : "  -  " + obj.lastModified),
                     13, INK, false);
             row.setPadding(dp(10), dp(8), dp(10), dp(8));
@@ -433,11 +507,18 @@ public class MainActivity extends Activity {
             return;
         }
         S3Client.S3Object obj = selected;
+        final char[] passphrase;
+        if (Crypto.isEncryptedName(obj.displayName())) {
+            passphrase = passphraseOrWarn("restore this encrypted file");
+            if (passphrase == null) return;
+        } else {
+            passphrase = null;
+        }
         downloadButton.setEnabled(false);
         status("Downloading " + obj.displayName() + "...");
         io.execute(() -> {
             try {
-                String where = downloadToDownloads(s3, obj);
+                String where = downloadToDownloads(s3, obj, passphrase);
                 runOnUiThread(() -> {
                     downloadButton.setEnabled(true);
                     status("Restored to " + where);
@@ -446,18 +527,40 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     downloadButton.setEnabled(true);
-                    status("Download failed: " + e.getMessage());
+                    status("Download failed: " + Errors.friendly(e));
                     log("Download failed: " + e);
                 });
+            } finally {
+                if (passphrase != null) java.util.Arrays.fill(passphrase, '\0');
             }
         });
     }
 
     /** Public Downloads/TinyBucketBackup via MediaStore (API 29+), else app dir. */
-    private String downloadToDownloads(S3Client s3, S3Client.S3Object obj) throws Exception {
+    private String downloadToDownloads(S3Client s3, S3Client.S3Object obj, char[] passphrase)
+            throws Exception {
         String name = obj.displayName();
+        boolean encrypted = Crypto.isEncryptedName(name);
         // Strip the <timestamp>- prefix added at backup time for a clean restore name.
-        String restored = name.replaceFirst("^\\d{8}-\\d{6}-", "");
+        String restored = Crypto.stripSuffix(name.replaceFirst("^\\d{8}-\\d{6}-", ""));
+        if (encrypted) {
+            // Download ciphertext to cache, decrypt to a temp file (tag
+            // verifies before anything is published), then copy out.
+            File encTmp = File.createTempFile("tb-dl-enc-", ".tmp", getCacheDir());
+            File plainTmp = File.createTempFile("tb-dl-plain-", ".tmp", getCacheDir());
+            try {
+                try (OutputStream out = new FileOutputStream(encTmp)) {
+                    s3.getObject(obj.key, out);
+                }
+                Crypto.decryptFile(encTmp, plainTmp, passphrase);
+                return publishToDownloads(plainTmp, restored);
+            } finally {
+                //noinspection ResultOfMethodCallIgnored
+                encTmp.delete();
+                //noinspection ResultOfMethodCallIgnored
+                plainTmp.delete();
+            }
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, restored);
@@ -479,6 +582,38 @@ public class MainActivity extends Activity {
         File dest = new File(dir, restored);
         try (OutputStream out = new FileOutputStream(dest)) {
             s3.getObject(obj.key, out);
+        }
+        return dest.getAbsolutePath();
+    }
+
+    private String publishToDownloads(File plain, String restored) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, restored);
+            values.put(MediaStore.Downloads.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/TinyBucketBackup");
+            Uri uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri != null) {
+                try (OutputStream out = getContentResolver().openOutputStream(uri);
+                     java.io.InputStream in = new java.io.FileInputStream(plain)) {
+                    if (out == null) throw new IllegalStateException("Cannot open Downloads file");
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                return "Downloads/TinyBucketBackup/" + restored;
+            }
+        }
+        File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (dir == null) dir = new File(getFilesDir(), "Downloads");
+        if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("Cannot create " + dir);
+        File dest = new File(dir, restored);
+        try (OutputStream out = new FileOutputStream(dest);
+             java.io.InputStream in = new java.io.FileInputStream(plain)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         }
         return dest.getAbsolutePath();
     }
