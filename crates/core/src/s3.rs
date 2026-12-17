@@ -14,12 +14,15 @@
 //! and/or `TB_BACKUP_S3_*` / `TB_BACKUP_ENDPOINT` / `TB_BACKUP_BUCKET`
 //! env overrides.
 //!
-//! WARNING: chunks are compressed but NOT encrypted (Phases 21-30).
-//! Anyone with bucket access can read backup contents. Use a private
-//! bucket and do not push sensitive data yet.
+//! With encryption enabled (Phases 21-30) chunks and manifests are
+//! encrypted client-side before upload and the wrapped keys file is
+//! synced to `keys/keys.toml` (safe: slots need passphrase/recovery/
+//! escrow to unlock). Without encryption anyone with bucket access
+//! can read backup contents — use a private bucket.
 
 use crate::chunking::{chunk_data, ChunkerConfig};
-use crate::compression::{decode_chunk_blob, encode_chunk_blob};
+use crate::compression::encode_chunk_blob;
+use crate::crypto::{self, Vault};
 use crate::{
     manifest_text, now_unix, parse_manifest, safe_join, sha256_hex, Config, Error, LocalStore,
     Result, Snapshot, SnapshotStore,
@@ -179,6 +182,9 @@ impl S3Config {
     }
     pub fn snapshots_prefix(&self) -> String {
         self.key("snapshots/")
+    }
+    pub fn keys_key(&self) -> String {
+        self.key("keys/keys.toml")
     }
 }
 
@@ -631,12 +637,15 @@ pub struct TransferStats {
     pub chunks_transferred: usize,
     pub chunks_skipped: usize,
     pub bytes_transferred: u64,
+    pub encrypted: bool,
 }
 
 pub struct TinyBucketStore {
     pub client: S3Client,
     pub chunker: ChunkerConfig,
     pub compression_level: u32,
+    pub encrypt_new: bool,
+    pub vault: Option<Vault>,
 }
 
 impl TinyBucketStore {
@@ -645,6 +654,8 @@ impl TinyBucketStore {
             client: S3Client::new(config)?,
             chunker: ChunkerConfig::default(),
             compression_level: 6,
+            encrypt_new: false,
+            vault: None,
         })
     }
 
@@ -653,7 +664,58 @@ impl TinyBucketStore {
             client: S3Client::new(S3Config::from_config(cfg)?)?,
             chunker: cfg.chunker_config(),
             compression_level: cfg.compression_level,
+            encrypt_new: cfg.encryption,
+            vault: None,
         })
+    }
+
+    pub fn with_vault(mut self, vault: Vault) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+
+    fn require_vault(&self, action: &str) -> Result<&Vault> {
+        self.vault.as_ref().ok_or_else(|| {
+            Error::Crypto(format!(
+                "{action} needs an unlocked vault: set TB_BACKUP_PASSPHRASE                  (or recovery key file) and retry"
+            ))
+        })
+    }
+
+    fn parse_manifest_maybe_encrypted(&self, text: &str) -> Result<Snapshot> {
+        if crypto::is_encrypted_manifest(text) {
+            let vault = self.require_vault("reading an encrypted remote manifest")?;
+            parse_manifest(&crypto::decrypt_manifest_text(text, vault)?)
+        } else {
+            parse_manifest(text)
+        }
+    }
+
+    /// Fetch the wrapped keys file from the remote, if present.
+    /// Safe to download: slots still need passphrase/recovery/escrow.
+    pub fn fetch_keys_text(&self) -> Result<Option<String>> {
+        match self.client.get_object(&self.client.config.keys_key())? {
+            Some(body) => Ok(Some(String::from_utf8_lossy(&body).to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// Upload the local wrapped keys file (before chunks, so a fresh
+    /// device can always unlock what it downloads).
+    pub fn push_keys(&self, local: &LocalStore) -> Result<bool> {
+        let path = crypto::KeyringFile::path_in(&local.dir);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let text = std::fs::read_to_string(&path)?;
+        // Validate before upload; never push a corrupt keys file.
+        crypto::KeyringFile::from_toml(&text)?;
+        self.client.put_object(
+            &self.client.config.keys_key(),
+            text.as_bytes(),
+            "text/plain; charset=utf-8",
+        )?;
+        Ok(true)
     }
 
     pub fn health_check(&self) -> Result<HealthReport> {
@@ -687,9 +749,14 @@ impl TinyBucketStore {
     pub fn push_local(&self, local: &LocalStore, snapshot_id: &str) -> Result<TransferStats> {
         Self::check_snapshot_id(snapshot_id)?;
         let snapshot = local.get_snapshot(snapshot_id)?;
+        if snapshot.encrypted && self.vault.is_none() && local.vault.is_none() {
+            self.require_vault("pushing an encrypted snapshot")?;
+        }
+        self.push_keys(local)?;
         let mut stats = TransferStats {
             snapshot_id: snapshot_id.to_string(),
             files: snapshot.files.len(),
+            encrypted: snapshot.encrypted,
             ..Default::default()
         };
         let mut seen: Vec<String> = Vec::new();
@@ -707,8 +774,13 @@ impl TinyBucketStore {
                 seen.push(chunk.hash.clone());
                 stats.chunks_total += 1;
                 let blob = local.read_chunk_blob(&chunk.hash)?;
-                // Verify before upload so we never push corrupt data.
-                decode_chunk_blob(&blob, Some(&chunk.hash))?;
+                // Verify (decrypt-check when encrypted) before upload
+                // so we never push corrupt data.
+                crypto::decode_chunk_blob_any(
+                    &blob,
+                    Some(&chunk.hash),
+                    self.vault.as_ref().or(local.vault.as_ref()),
+                )?;
                 if self.upload_chunk(&chunk.hash, &blob)? {
                     stats.chunks_transferred += 1;
                     stats.bytes_transferred += blob.len() as u64;
@@ -717,7 +789,8 @@ impl TinyBucketStore {
                 }
             }
         }
-        let manifest = manifest_text(&snapshot);
+        // Raw manifest: encrypted envelope transfers verbatim.
+        let manifest = local.read_manifest_text(snapshot_id)?;
         self.client.put_object(
             &self.client.config.manifest_key(snapshot_id),
             manifest.as_bytes(),
@@ -732,10 +805,11 @@ impl TinyBucketStore {
     /// are skipped, so re-running resumes.
     pub fn pull_to_local(&self, local: &LocalStore, snapshot_id: &str) -> Result<TransferStats> {
         Self::check_snapshot_id(snapshot_id)?;
-        let snapshot = self.fetch_manifest(snapshot_id)?;
+        let (snapshot, raw_manifest) = self.fetch_manifest_raw(snapshot_id)?;
         let mut stats = TransferStats {
             snapshot_id: snapshot_id.to_string(),
             files: snapshot.files.len(),
+            encrypted: snapshot.encrypted,
             ..Default::default()
         };
         let mut seen: Vec<String> = Vec::new();
@@ -754,24 +828,30 @@ impl TinyBucketStore {
                 let blob = self.client.get_object(&key)?.ok_or_else(|| {
                     Error::NotFound(format!("remote chunk {} for snapshot {snapshot_id}", chunk.hash))
                 })?;
-                decode_chunk_blob(&blob, Some(&chunk.hash))?;
+                crypto::decode_chunk_blob_any(&blob, Some(&chunk.hash), self.vault.as_ref())?;
                 stats.bytes_transferred += blob.len() as u64;
                 local.write_chunk_blob(&chunk.hash, &blob)?;
                 stats.chunks_transferred += 1;
             }
         }
-        local.write_manifest(&snapshot)?;
+        local.write_manifest_raw(snapshot_id, &raw_manifest)?;
         Ok(stats)
     }
 
     fn fetch_manifest(&self, snapshot_id: &str) -> Result<Snapshot> {
+        Ok(self.fetch_manifest_raw(snapshot_id)?.0)
+    }
+
+    fn fetch_manifest_raw(&self, snapshot_id: &str) -> Result<(Snapshot, String)> {
         Self::check_snapshot_id(snapshot_id)?;
         let key = self.client.config.manifest_key(snapshot_id);
         let body = self
             .client
             .get_object(&key)?
             .ok_or_else(|| Error::NotFound(format!("remote snapshot {snapshot_id}")))?;
-        parse_manifest(&String::from_utf8_lossy(&body))
+        let text = String::from_utf8_lossy(&body).to_string();
+        let snapshot = self.parse_manifest_maybe_encrypted(&text)?;
+        Ok((snapshot, text))
     }
 
     /// Restore a remote snapshot to `dest`, optionally only the given
@@ -802,9 +882,23 @@ impl TinyBucketStore {
                 let blob = self.client.get_object(&key)?.ok_or_else(|| {
                     Error::NotFound(format!("remote chunk {}", chunk.hash))
                 })?;
-                plain.extend_from_slice(&decode_chunk_blob(&blob, Some(&chunk.hash))?);
+                plain.extend_from_slice(&crypto::decode_chunk_blob_any(
+                    &blob,
+                    Some(&chunk.hash),
+                    self.vault.as_ref(),
+                )?);
             }
-            crate::verify_file_hash(file, &plain)?;
+            if file.hash.starts_with("hmac-sha256:") {
+                let vault = self.require_vault("verifying an encrypted remote snapshot")?;
+                if !vault.verify_file_hash(&file.hash, &plain) {
+                    return Err(Error::Integrity(format!(
+                        "{} keyed file hash mismatch",
+                        file.relative_path.display()
+                    )));
+                }
+            } else {
+                crate::verify_file_hash(file, &plain)?;
+            }
             let to = safe_join(dest, &file.relative_path)?;
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -822,23 +916,48 @@ impl SnapshotStore for TinyBucketStore {
     fn put_snapshot(&self, snapshot: &Snapshot, source_root: &Path) -> Result<()> {
         Self::check_snapshot_id(&snapshot.id)?;
         let mut finalized = snapshot.clone();
+        if self.encrypt_new {
+            let vault = self.require_vault("encrypted remote backup")?;
+            finalized.encrypted = true;
+            finalized.key_generation = Some(vault.active_generation);
+        }
         for file in &mut finalized.files {
             let bytes = std::fs::read(source_root.join(&file.relative_path))?;
             let codec = if self.compression_level == 0 { "none" } else { "deflate" };
             let mut refs = chunk_data(&bytes, &self.chunker, codec);
             for chunk in &mut refs {
                 let plain = &bytes[chunk.offset as usize..(chunk.offset + chunk.length) as usize];
-                let (hash, used, blob) = encode_chunk_blob(plain, self.compression_level)?;
-                debug_assert_eq!(hash, chunk.hash);
-                chunk.codec = used.as_str().to_string();
+                let (hash, codec, blob) = if finalized.encrypted {
+                    let vault = self.require_vault("encrypted remote backup")?;
+                    crypto::encode_encrypted_chunk_blob(plain, self.compression_level, vault)?
+                } else {
+                    let (hash, used, blob) = encode_chunk_blob(plain, self.compression_level)?;
+                    (hash, used.as_str().to_string(), blob)
+                };
+                chunk.hash = hash;
+                chunk.codec = codec;
                 chunk.stored_length = blob.len() as u64;
                 self.upload_chunk(&chunk.hash, &blob)?;
             }
             file.size = bytes.len() as u64;
-            file.hash = format!("sha256:{}", sha256_hex(&bytes));
+            file.hash = if finalized.encrypted {
+                self.require_vault("encrypted remote backup")?.file_hash(&bytes)
+            } else {
+                format!("sha256:{}", sha256_hex(&bytes))
+            };
             file.chunks = refs;
         }
-        let manifest = manifest_text(&finalized);
+        let manifest = if finalized.encrypted {
+            let vault = self.require_vault("encrypted remote backup")?;
+            crypto::encrypt_manifest_text(
+                &manifest_text(&finalized),
+                &finalized.id,
+                finalized.created_unix,
+                vault,
+            )?
+        } else {
+            manifest_text(&finalized)
+        };
         self.client.put_object(
             &self.client.config.manifest_key(&finalized.id),
             manifest.as_bytes(),
@@ -853,7 +972,7 @@ impl SnapshotStore for TinyBucketStore {
         for object in objects {
             if object.key.ends_with("/manifest.txt") {
                 if let Some(body) = self.client.get_object(&object.key)? {
-                    out.push(parse_manifest(&String::from_utf8_lossy(&body))?);
+                    out.push(self.parse_manifest_maybe_encrypted(&String::from_utf8_lossy(&body))?);
                 }
             }
         }

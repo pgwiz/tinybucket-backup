@@ -302,3 +302,81 @@ fn mock_s3_push_list_pull_restore() {
         assert!(!auth.contains("test-secret-key"), "secret leaked: {auth}");
     }
 }
+
+#[test]
+fn mock_s3_encrypted_push_pull_fresh_device() {
+    use tinybucket_backup_core::crypto::KdfParams;
+    use tinybucket_backup_core::KeyringFile;
+    let (endpoint, objects, _auths) = mock_s3();
+
+    let src = tempdir("enc-src");
+    let secret = "REMOTE-SECRET-CONTENT ".repeat(400);
+    std::fs::write(src.join("diary.txt"), &secret).unwrap();
+
+    let mut cfg = Config::new(Profile::Personal, "enc-device", tempdir("enc-store"));
+    cfg.chunk_min_bytes = 1024;
+    cfg.chunk_avg_bytes = 4096;
+    cfg.chunk_max_bytes = 16384;
+    cfg.encryption = true;
+    let (keyring, vault, _recovery) =
+        KeyringFile::create("remote passphrase", KdfParams::test_fast()).unwrap();
+    keyring.save(&cfg.store_dir).unwrap();
+
+    let local = LocalStore::from_config(&cfg).with_vault(
+        KeyringFile::load(&cfg.store_dir).unwrap().unlock_passphrase("remote passphrase").unwrap(),
+    );
+    let snap = scan_snapshot(&cfg, &src).unwrap();
+    local.put_snapshot_with_stats(&snap, &src).unwrap();
+
+    let remote = remote_store(&endpoint).with_vault(vault);
+    let pushed = remote.push_local(&local, &snap.id).unwrap();
+    assert!(pushed.encrypted);
+    assert!(pushed.chunks_transferred > 0);
+
+    // Bucket holds only ciphertext + wrapped keys: no plaintext, no
+    // file names, no passphrase anywhere in any object.
+    {
+        let store = objects.lock().unwrap();
+        assert!(store.contains_key("tinybucket-backup/keys/keys.toml"), "keys synced");
+        for (key, body) in store.iter() {
+            let text = String::from_utf8_lossy(body);
+            assert!(!text.contains("REMOTE-SECRET"), "plaintext leaked in {key}");
+            assert!(!text.contains("diary.txt"), "file name leaked in {key}");
+            assert!(!text.contains("remote passphrase"), "passphrase leaked in {key}");
+        }
+        let manifest = String::from_utf8_lossy(
+            &store[&format!("tinybucket-backup/snapshots/{}/manifest.txt", snap.id)],
+        )
+        .to_string();
+        assert!(manifest.starts_with("format=3\n"), "{manifest}");
+    }
+
+    // Locked remote cannot list encrypted snapshots.
+    let locked_remote = remote_store(&endpoint);
+    assert!(locked_remote.list_snapshots().is_err());
+
+    // Fresh device: fetch wrapped keys, unlock with passphrase, pull, restore.
+    let fresh_dir = tempdir("enc-fresh");
+    let keys_text = locked_remote.fetch_keys_text().unwrap().expect("keys on remote");
+    let fresh_keyring = KeyringFile::from_toml(&keys_text).unwrap();
+    fresh_keyring.save(&fresh_dir).unwrap();
+    assert!(fresh_keyring.unlock_passphrase("wrong").is_err());
+    let fresh_vault = fresh_keyring.unlock_passphrase("remote passphrase").unwrap();
+    let fresh_remote = remote_store(&endpoint).with_vault(
+        fresh_keyring.unlock_passphrase("remote passphrase").unwrap(),
+    );
+    assert_eq!(fresh_remote.list_snapshots().unwrap().len(), 1);
+    let mut fresh_cfg = cfg.clone();
+    fresh_cfg.store_dir = fresh_dir.clone();
+    let fresh = LocalStore::from_config(&fresh_cfg).with_vault(fresh_vault);
+    let pulled = fresh_remote.pull_to_local(&fresh, &snap.id).unwrap();
+    assert!(pulled.encrypted);
+    assert!(fresh.drill(Some(&snap.id)).unwrap().verify.is_ok());
+    let dest = tempdir("enc-restore");
+    assert_eq!(fresh.restore(&snap.id, &dest).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(dest.join("diary.txt")).unwrap(), secret);
+    // Direct remote restore also decrypts.
+    let dest2 = tempdir("enc-restore2");
+    assert_eq!(fresh_remote.restore(&snap.id, &dest2).unwrap(), 1);
+    assert_eq!(std::fs::read_to_string(dest2.join("diary.txt")).unwrap(), secret);
+}

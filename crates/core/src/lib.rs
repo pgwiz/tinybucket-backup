@@ -1,15 +1,17 @@
 //! TinyBucket Backup core engine.
 //!
-//! Phases 1-7 + 11-13: local snapshot store, config v2 (validation, env
-//! overrides, per-profile defaults, doctor), device identity/registry,
-//! content-defined chunking, SHA-256 content addressing, deduplicating
-//! chunk store with refcount/GC, DEFLATE chunk compression, and a
-//! minimal TinyBucket S3 remote store (SigV4, push/pull/list/restore).
+//! Phases 1-7 + 11-13 + 21-30: local snapshot store, config v2,
+//! device identity/registry, content-defined chunking, SHA-256
+//! content addressing, deduplicating chunk store with refcount/GC,
+//! DEFLATE chunk compression, a minimal TinyBucket S3 remote store
+//! (SigV4, push/pull/list/restore), and client-side encryption
+//! (Argon2id passphrase KDF, XChaCha20-Poly1305 chunk + manifest
+//! encryption, recovery key, optional escrow, key rotation).
 //!
-//! WARNING: encryption is NOT implemented yet (Phases 21-30). Chunks
-//! are compressed and hash-verified, but anyone who can read the local
-//! store or the bucket can read backup contents. Do not use early
-//! builds for sensitive data. See docs/STORE.md and docs/REMOTE.md.
+//! Encryption is opt-in per config (`encryption = true`, set by
+//! `init --encrypt` / `keys init`). Stores without it remain readable
+//! by anyone with store/bucket access. See docs/ENCRYPTION.md and
+//! docs/THREAT-MODEL.md before backing up sensitive data.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,10 +22,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod chunking;
 pub mod compression;
+pub mod crypto;
 pub mod s3;
 
 pub use chunking::{chunk_data, chunk_ranges, ChunkRef, ChunkerConfig};
 pub use compression::{compression_ratio, Codec};
+pub use crypto::{
+    append_audit, decode_chunk_blob_any, encode_encrypted_chunk_blob, is_encrypted_blob,
+    is_encrypted_manifest, read_audit, EncryptedManifestHeader, EscrowPackage, KdfParams,
+    KeyringFile, RecoveryKey, SlotKind, Vault,
+};
 pub use s3::{
     HealthReport, S3Client, S3Config, S3Credentials, S3Object, TinyBucketStore, TransferStats,
 };
@@ -40,6 +48,8 @@ pub enum Error {
     Integrity(String),
     /// Remote (S3) request failed. Never contains credentials.
     Remote(String),
+    /// Encryption/key failure. Never contains key material or passphrases.
+    Crypto(String),
 }
 
 impl fmt::Display for Error {
@@ -51,6 +61,7 @@ impl fmt::Display for Error {
             Error::NotImplemented(m) => write!(f, "not implemented yet: {m}"),
             Error::Integrity(m) => write!(f, "integrity check failed: {m}"),
             Error::Remote(m) => write!(f, "remote store error: {m}"),
+            Error::Crypto(m) => write!(f, "encryption error: {m}"),
         }
     }
 }
@@ -168,9 +179,8 @@ pub enum EscrowPolicy {
 /// Hybrid key model locked in scope: passphrase-derived key plus a
 /// recovery key file, with optional server escrow.
 ///
-/// Phase 1 defines the model only. Key derivation/encryption are NOT
-/// implemented; `kdf` names the planned algorithm so config files are
-/// forward-compatible.
+/// Implemented in Phases 21-30 (see crypto.rs): Argon2id passphrase
+/// slot + recovery slot + optional escrow slot wrap the vault key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyModel {
     pub kdf: &'static str, // planned: "argon2id"
@@ -214,6 +224,9 @@ pub struct Config {
     pub follow_symlinks: bool,
     /// None = unlimited.
     pub bandwidth_limit_kbps: Option<u64>,
+    /// Client-side encryption for new snapshots (Phases 21-30).
+    /// Passphrases are never stored in config (env/file only).
+    pub encryption: bool,
     pub keys: KeyModel,
     /// Unknown keys seen while parsing (surfaced as doctor warnings,
     /// never written back).
@@ -265,6 +278,7 @@ impl Config {
             verify_on_backup: d.verify_on_backup,
             follow_symlinks: d.follow_symlinks,
             bandwidth_limit_kbps: d.bandwidth_limit_kbps,
+            encryption: false,
             keys: KeyModel::default(),
             unknown_keys: Vec::new(),
         }
@@ -307,6 +321,7 @@ impl Config {
         if let Some(kbps) = self.bandwidth_limit_kbps {
             s.push_str(&format!("bandwidth_limit_kbps = {kbps}\n"));
         }
+        s.push_str(&format!("encryption = {}\n", self.encryption));
         s.push_str(&format!("escrow = \"{}\"\n", self.keys.escrow.as_str()));
         if let Some(r) = &self.keys.recovery_key_file {
             s.push_str(&format!(
@@ -327,7 +342,7 @@ impl Config {
             "version", "profile", "device_name", "device_id", "store_dir", "endpoint", "bucket",
             "s3_region", "s3_prefix", "chunk_min_bytes", "chunk_avg_bytes", "chunk_max_bytes",
             "compression_level", "keep_snapshots", "verify_on_backup", "follow_symlinks",
-            "bandwidth_limit_kbps", "escrow", "recovery_key_file", "sources",
+            "bandwidth_limit_kbps", "encryption", "escrow", "recovery_key_file", "sources",
         ];
         // Credentials are env-only (TB_BACKUP_S3_ACCESS_KEY /
         // TB_BACKUP_S3_SECRET_KEY); refuse them in the config file so
@@ -335,6 +350,7 @@ impl Config {
         const SECRET_KEYS: &[&str] = &[
             "access_key", "secret_key", "s3_access_key", "s3_secret_key",
             "aws_access_key_id", "aws_secret_access_key", "password",
+            "passphrase", "tb_backup_passphrase", "recovery_key", "escrow_secret",
         ];
         let mut kv: BTreeMap<String, String> = BTreeMap::new();
         let mut unknown_keys = Vec::new();
@@ -445,6 +461,9 @@ impl Config {
                 Error::InvalidConfig(format!("bandwidth_limit_kbps must be a number, got '{v}'"))
             })?);
         }
+        if let Some(v) = kv.get("encryption") {
+            cfg.encryption = parse_bool("encryption", v)?;
+        }
         if let Some(v) = get_str("escrow") {
             cfg.keys.escrow = EscrowPolicy::parse(&v)?;
         }
@@ -455,7 +474,7 @@ impl Config {
 
     /// Apply `TB_BACKUP_*` environment overrides. Returns the names of
     /// variables that were applied, in a stable order. Supported:
-    /// PROFILE, DEVICE_NAME, DEVICE_ID, STORE_DIR, ENDPOINT, BUCKET, ESCROW,
+    /// PROFILE, DEVICE_NAME, DEVICE_ID, STORE_DIR, ENDPOINT, BUCKET, ESCROW, ENCRYPTION,
     /// KEEP_SNAPSHOTS, VERIFY_ON_BACKUP, FOLLOW_SYMLINKS,
     /// BANDWIDTH_LIMIT_KBPS, SOURCES (OS path-list separated),
     /// CHUNK_MIN_BYTES, CHUNK_AVG_BYTES, CHUNK_MAX_BYTES,
@@ -494,6 +513,9 @@ impl Config {
         }
         if let Some(v) = take("TB_BACKUP_BUCKET") {
             self.bucket = Some(v);
+        }
+        if let Some(v) = take("TB_BACKUP_ENCRYPTION") {
+            self.encryption = parse_bool("TB_BACKUP_ENCRYPTION", &v)?;
         }
         if let Some(v) = take("TB_BACKUP_ESCROW") {
             self.keys.escrow = EscrowPolicy::parse(&v)?;
@@ -749,9 +771,28 @@ impl Config {
             if !r.exists() {
                 issues.push(ConfigIssue::warning(
                     "recovery_key_file",
-                    format!("{} does not exist yet (generated in Phase 23)", r.display()),
+                    format!("{} does not exist (recovery unlock unavailable)", r.display()),
                 ));
             }
+        }
+        if self.encryption {
+            if !crypto::KeyringFile::exists_in(&self.store_dir) {
+                issues.push(ConfigIssue::error(
+                    "encryption",
+                    "encryption is on but keys.toml is missing from the store                      (run tb-backup keys init, or pull it from the remote)",
+                ));
+            }
+            if self.keys.recovery_key_file.is_none() {
+                issues.push(ConfigIssue::warning(
+                    "recovery_key_file",
+                    "no recovery key file recorded; keep the recovery key somewhere safe offline",
+                ));
+            }
+        } else {
+            issues.push(ConfigIssue::warning(
+                "encryption",
+                "encryption is OFF: anyone who can read the store/bucket can read backups                  (enable with tb-backup keys init)",
+            ));
         }
         issues
     }
@@ -1189,6 +1230,10 @@ pub struct Snapshot {
     /// Stable device identity (Phase 3). None on pre-Phase-3 configs;
     /// generated by init / `device ensure` and stored in config.
     pub device_id: Option<String>,
+    /// True when chunks + manifest are encrypted (Phases 22/28).
+    pub encrypted: bool,
+    /// Chunk-encryption key generation (rotation, Phase 26).
+    pub key_generation: Option<u32>,
     pub files: Vec<FileEntry>,
 }
 
@@ -1234,6 +1279,8 @@ pub struct BackupStats {
     pub stored_bytes_new: u64,
     /// Bytes the snapshot's unique chunks occupy in the store.
     pub stored_bytes_referenced: u64,
+    pub encrypted: bool,
+    pub key_generation: Option<u32>,
 }
 
 impl BackupStats {
@@ -1263,7 +1310,18 @@ pub struct VerifyReport {
     pub files: usize,
     pub chunks_checked: usize,
     pub plain_bytes: u64,
+    pub encrypted_snapshots: usize,
     pub errors: Vec<String>,
+}
+
+/// Restore drill (Phase 30): full decrypt + hash verification of a
+/// snapshot without writing any restored files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DrillReport {
+    pub verify: VerifyReport,
+    pub snapshot_ids: Vec<String>,
+    pub encrypted: bool,
+    pub key_generation: Option<u32>,
 }
 
 impl VerifyReport {
@@ -1281,21 +1339,46 @@ pub struct LocalStore {
     pub dir: PathBuf,
     pub chunker: ChunkerConfig,
     pub compression_level: u32,
+    /// Encrypt new snapshots (config `encryption = true`).
+    pub encrypt_new: bool,
+    /// Unlocked vault, required to write encrypted snapshots and to
+    /// read encrypted chunks/manifests. Plaintext snapshots in the
+    /// same store stay readable without it (mixed stores).
+    pub vault: Option<crypto::Vault>,
 }
 
 impl LocalStore {
     pub fn new(dir: PathBuf) -> Self {
-        LocalStore { dir, chunker: ChunkerConfig::default(), compression_level: 6 }
+        LocalStore {
+            dir,
+            chunker: ChunkerConfig::default(),
+            compression_level: 6,
+            encrypt_new: false,
+            vault: None,
+        }
     }
     pub fn from_config(cfg: &Config) -> Self {
         LocalStore {
             dir: cfg.store_dir.clone(),
             chunker: cfg.chunker_config(),
             compression_level: cfg.compression_level,
+            encrypt_new: cfg.encryption,
+            vault: None,
         }
     }
     pub fn with_options(dir: PathBuf, chunker: ChunkerConfig, compression_level: u32) -> Self {
-        LocalStore { dir, chunker, compression_level }
+        LocalStore { dir, chunker, compression_level, encrypt_new: false, vault: None }
+    }
+    pub fn with_vault(mut self, vault: crypto::Vault) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+    pub fn require_vault(&self, action: &str) -> Result<&crypto::Vault> {
+        self.vault.as_ref().ok_or_else(|| {
+            Error::Crypto(format!(
+                "{action} needs an unlocked vault: set TB_BACKUP_PASSPHRASE                  (or TB_BACKUP_PASSPHRASE_FILE / recovery key file) and retry"
+            ))
+        })
     }
     fn snapshots_dir(&self) -> PathBuf {
         self.dir.join("snapshots")
@@ -1327,7 +1410,7 @@ impl LocalStore {
         if path.exists() {
             return Ok(false);
         }
-        compression::decode_chunk_blob(blob, Some(hash))?;
+        crypto::decode_chunk_blob_any(blob, Some(hash), self.vault.as_ref())?;
         fs::create_dir_all(self.chunks_dir())?;
         let tmp = self.chunks_dir().join(format!(".tmp-{hash}-{}", std::process::id()));
         fs::write(&tmp, blob)?;
@@ -1356,18 +1439,55 @@ impl LocalStore {
 
     pub fn get_snapshot(&self, snapshot_id: &str) -> Result<Snapshot> {
         Self::check_snapshot_id(snapshot_id)?;
+        let text = self.read_manifest_text(snapshot_id)?;
+        self.parse_manifest_maybe_encrypted(&text)
+    }
+
+    /// Raw manifest bytes as stored (encrypted envelope when the
+    /// snapshot is encrypted). Used by remote push/pull so ciphertext
+    /// is transferred verbatim.
+    pub fn read_manifest_text(&self, snapshot_id: &str) -> Result<String> {
+        Self::check_snapshot_id(snapshot_id)?;
         let manifest = self.snapshots_dir().join(snapshot_id).join("manifest.txt");
         if !manifest.exists() {
             return Err(Error::NotFound(format!("snapshot {snapshot_id}")));
         }
-        parse_manifest(&fs::read_to_string(manifest)?)
+        Ok(fs::read_to_string(manifest)?)
+    }
+
+    pub fn parse_manifest_maybe_encrypted(&self, text: &str) -> Result<Snapshot> {
+        if crypto::is_encrypted_manifest(text) {
+            let vault = self.require_vault("reading an encrypted manifest")?;
+            let plain = crypto::decrypt_manifest_text(text, vault)?;
+            parse_manifest(&plain)
+        } else {
+            parse_manifest(text)
+        }
     }
 
     pub fn write_manifest(&self, snapshot: &Snapshot) -> Result<()> {
-        Self::check_snapshot_id(&snapshot.id)?;
-        let base = self.snapshots_dir().join(&snapshot.id);
+        let text = if snapshot.encrypted {
+            let vault = self.require_vault("writing an encrypted manifest")?;
+            crypto::encrypt_manifest_text(
+                &manifest_text(snapshot),
+                &snapshot.id,
+                snapshot.created_unix,
+                vault,
+            )?
+        } else {
+            manifest_text(snapshot)
+        };
+        self.write_manifest_raw(&snapshot.id, &text)
+    }
+
+    pub fn write_manifest_raw(&self, snapshot_id: &str, text: &str) -> Result<()> {
+        Self::check_snapshot_id(snapshot_id)?;
+        let base = self.snapshots_dir().join(snapshot_id);
         fs::create_dir_all(&base)?;
-        fs::write(base.join("manifest.txt"), manifest_text(snapshot))?;
+        // Atomic replace so a crash cannot leave a torn manifest.
+        let tmp = base.join(format!(".manifest-tmp-{}", std::process::id()));
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, base.join("manifest.txt"))?;
         Ok(())
     }
 
@@ -1382,9 +1502,16 @@ impl LocalStore {
     ) -> Result<BackupStats> {
         self.chunker.validate()?;
         let mut finalized = snapshot.clone();
+        if self.encrypt_new {
+            let vault = self.require_vault("encrypted backup")?;
+            finalized.encrypted = true;
+            finalized.key_generation = Some(vault.active_generation);
+        }
         let mut stats = BackupStats {
             snapshot_id: snapshot.id.clone(),
             files: snapshot.files.len(),
+            encrypted: finalized.encrypted,
+            key_generation: finalized.key_generation,
             ..Default::default()
         };
         let codec_name = if self.compression_level == 0 { "none" } else { "deflate" };
@@ -1392,17 +1519,27 @@ impl LocalStore {
         for file in &mut finalized.files {
             let bytes = fs::read(source_root.join(&file.relative_path))?;
             file.size = bytes.len() as u64;
-            file.hash = format!("sha256:{}", sha256_hex(&bytes));
+            file.hash = if finalized.encrypted {
+                self.require_vault("encrypted backup")?.file_hash(&bytes)
+            } else {
+                format!("sha256:{}", sha256_hex(&bytes))
+            };
             stats.plain_bytes += file.size;
             let mut refs = chunk_data(&bytes, &self.chunker, codec_name);
             for chunk in &mut refs {
                 stats.chunk_refs += 1;
                 let plain =
                     &bytes[chunk.offset as usize..(chunk.offset + chunk.length) as usize];
-                let (hash, used, blob) =
-                    compression::encode_chunk_blob(plain, self.compression_level)?;
-                debug_assert_eq!(hash, chunk.hash);
-                chunk.codec = used.as_str().to_string();
+                let (hash, codec, blob) = if finalized.encrypted {
+                    let vault = self.require_vault("encrypted backup")?;
+                    crypto::encode_encrypted_chunk_blob(plain, self.compression_level, vault)?
+                } else {
+                    let (hash, used, blob) =
+                        compression::encode_chunk_blob(plain, self.compression_level)?;
+                    (hash, used.as_str().to_string(), blob)
+                };
+                chunk.hash = hash;
+                chunk.codec = codec;
                 chunk.stored_length = blob.len() as u64;
                 if counted.contains(&chunk.hash) {
                     continue;
@@ -1418,8 +1555,7 @@ impl LocalStore {
                     // Manifest must describe the blob actually stored,
                     // which may predate a compression-level change.
                     let existing = self.read_chunk_blob(&chunk.hash)?;
-                    let header = compression::blob_header(&existing)?;
-                    chunk.codec = header.codec.as_str().to_string();
+                    chunk.codec = blob_codec_name(&existing)?;
                     chunk.stored_length = existing.len() as u64;
                 }
             }
@@ -1432,6 +1568,61 @@ impl LocalStore {
         }
         self.write_manifest(&finalized)?;
         Ok(stats)
+    }
+
+    /// Check a file hash, using the vault for keyed (`hmac-sha256:`)
+    /// hashes in encrypted snapshots.
+    pub fn verify_file_hash(&self, file: &FileEntry, bytes: &[u8]) -> Result<()> {
+        if file.hash.starts_with("hmac-sha256:") {
+            let vault = self.require_vault("verifying an encrypted snapshot")?;
+            if vault.verify_file_hash(&file.hash, bytes) {
+                Ok(())
+            } else {
+                Err(Error::Integrity(format!(
+                    "{} keyed file hash mismatch",
+                    file.relative_path.display()
+                )))
+            }
+        } else {
+            verify_file_hash(file, bytes)
+        }
+    }
+
+    /// Restore drill (Phase 30): decrypt and hash-verify a snapshot
+    /// end to end without writing any files. Proves the passphrase /
+    /// recovery key and every chunk needed for a restore are present
+    /// and intact.
+    pub fn drill(&self, snapshot_id: Option<&str>) -> Result<DrillReport> {
+        match snapshot_id {
+            Some(id) => {
+                let snapshot = self.get_snapshot(id)?;
+                Ok(DrillReport {
+                    verify: self.verify_one(&snapshot),
+                    snapshot_ids: vec![snapshot.id.clone()],
+                    encrypted: snapshot.encrypted,
+                    key_generation: snapshot.key_generation,
+                })
+            }
+            None => {
+                let snapshots = self.list_snapshots()?;
+                let mut report = DrillReport {
+                    encrypted: snapshots.iter().any(|s| s.encrypted),
+                    key_generation: snapshots.iter().filter_map(|s| s.key_generation).max(),
+                    snapshot_ids: snapshots.iter().map(|s| s.id.clone()).collect(),
+                    ..Default::default()
+                };
+                for snapshot in &snapshots {
+                    let one = self.verify_one(snapshot);
+                    report.verify.snapshots += one.snapshots;
+                    report.verify.files += one.files;
+                    report.verify.chunks_checked += one.chunks_checked;
+                    report.verify.plain_bytes += one.plain_bytes;
+                    report.verify.encrypted_snapshots += one.encrypted_snapshots;
+                    report.verify.errors.extend(one.errors);
+                }
+                Ok(report)
+            }
+        }
     }
 
     /// Reference counts per chunk hash across all snapshot manifests.
@@ -1498,20 +1689,25 @@ impl LocalStore {
             total.files += one.files;
             total.chunks_checked += one.chunks_checked;
             total.plain_bytes += one.plain_bytes;
+            total.encrypted_snapshots += one.encrypted_snapshots;
             total.errors.extend(one.errors);
         }
         Ok(total)
     }
 
     fn verify_one(&self, snapshot: &Snapshot) -> VerifyReport {
-        let mut report = VerifyReport { snapshots: 1, ..Default::default() };
+        let mut report = VerifyReport {
+            snapshots: 1,
+            encrypted_snapshots: usize::from(snapshot.encrypted),
+            ..Default::default()
+        };
         let mut checked: Vec<String> = Vec::new();
         for file in &snapshot.files {
             report.files += 1;
             report.plain_bytes += file.size;
             match self.read_file_bytes(snapshot, file, &mut checked) {
                 Ok(bytes) => {
-                    if let Err(e) = verify_file_hash(file, &bytes) {
+                    if let Err(e) = self.verify_file_hash(file, &bytes) {
                         report.errors.push(format!(
                             "{} {}: {e}",
                             snapshot.id,
@@ -1565,7 +1761,8 @@ impl LocalStore {
             }
             expected_offset += chunk.length;
             let blob = self.read_chunk_blob(&chunk.hash)?;
-            let decoded = compression::decode_chunk_blob(&blob, Some(&chunk.hash))?;
+            let decoded =
+                crypto::decode_chunk_blob_any(&blob, Some(&chunk.hash), self.vault.as_ref())?;
             if decoded.len() as u64 != chunk.length {
                 return Err(Error::Integrity(format!(
                     "chunk {} length {} != index {}",
@@ -1606,7 +1803,7 @@ impl SnapshotStore for LocalStore {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path().join("manifest.txt");
             if path.exists() {
-                out.push(parse_manifest(&fs::read_to_string(path)?)?);
+                out.push(self.parse_manifest_maybe_encrypted(&fs::read_to_string(path)?)?);
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1615,11 +1812,20 @@ impl SnapshotStore for LocalStore {
 
     fn restore(&self, snapshot_id: &str, dest: &Path) -> Result<usize> {
         let snapshot = self.get_snapshot(snapshot_id)?;
+        // Verify (decrypt + hash) everything before writing anything,
+        // so a wrong key or corrupt chunk cannot leave a partial tree.
+        let drill = self.verify_one(&snapshot);
+        if !drill.is_ok() {
+            return Err(Error::Integrity(format!(
+                "restore aborted before writing: {}",
+                drill.errors.join("; ")
+            )));
+        }
         let mut checked = Vec::new();
         let mut count = 0;
         for file in &snapshot.files {
             let bytes = self.read_file_bytes(&snapshot, file, &mut checked)?;
-            verify_file_hash(file, &bytes)?;
+            self.verify_file_hash(file, &bytes)?;
             let to = safe_join(dest, &file.relative_path)?;
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
@@ -1651,7 +1857,17 @@ pub(crate) fn safe_join(dest: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Manifest format v2: header keys, then per file a `file` line
+/// Codec string recorded in the manifest for a stored blob.
+pub(crate) fn blob_codec_name(blob: &[u8]) -> Result<String> {
+    if crypto::is_encrypted_blob(blob) {
+        let header = crypto::encrypted_blob_header(blob)?;
+        Ok(format!("{}+{}", header.codec.as_str(), crypto::ENCRYPTION_ALG))
+    } else {
+        Ok(compression::blob_header(blob)?.codec.as_str().to_string())
+    }
+}
+
+/// Manifest format v2 (plaintext) / v3 (encrypted envelope, Phase 28): header keys, then per file a `file` line
 /// followed by its `chunk` index lines (see chunking.rs). Format v1
 /// manifests (no format/chunk lines, fnv1a file hashes) still parse.
 pub(crate) fn manifest_text(s: &Snapshot) -> String {
@@ -1664,6 +1880,12 @@ pub(crate) fn manifest_text(s: &Snapshot) -> String {
     );
     if let Some(id) = &s.device_id {
         out.push_str(&format!("device_id={id}\n"));
+    }
+    if s.encrypted {
+        out.push_str(&format!("encryption={}\n", crypto::ENCRYPTION_ALG));
+        if let Some(gen) = s.key_generation {
+            out.push_str(&format!("key_generation={gen}\n"));
+        }
     }
     for f in &s.files {
         out.push_str(&format!(
@@ -1683,6 +1905,7 @@ pub(crate) fn manifest_text(s: &Snapshot) -> String {
 pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
     let (mut id, mut created, mut profile, mut device, mut device_id) =
         (String::new(), 0u64, Profile::Personal, String::new(), None);
+    let (mut encrypted, mut key_generation) = (false, None);
     let mut files: Vec<FileEntry> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("file\t") {
@@ -1719,6 +1942,8 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
                 "profile" => profile = Profile::parse(v)?,
                 "device" => device = v.to_string(),
                 "device_id" => device_id = Some(v.to_string()),
+                "encryption" => encrypted = v == crypto::ENCRYPTION_ALG,
+                "key_generation" => key_generation = v.parse().ok(),
                 _ => {}
             }
         }
@@ -1726,7 +1951,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
     if id.is_empty() {
         return Err(Error::InvalidConfig("manifest missing id".into()));
     }
-    Ok(Snapshot { id, created_unix: created, profile, device_name: device, device_id, files })
+    Ok(Snapshot { id, created_unix: created, profile, device_name: device, device_id, encrypted, key_generation, files })
 }
 
 /// SHA-256 (Phase 5 content addressing).
@@ -1806,6 +2031,8 @@ pub fn scan_snapshot(cfg: &Config, source_root: &Path) -> Result<Snapshot> {
         profile: cfg.profile,
         device_name: cfg.device_name.clone(),
         device_id: cfg.device_id.clone(),
+        encrypted: cfg.encryption,
+        key_generation: None,
         files,
     })
 }

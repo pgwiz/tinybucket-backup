@@ -31,6 +31,8 @@ public final class BackupEngine {
         public long size;
         public String sha256;
         public String mime;
+        public boolean encrypted;
+        public long storedSize;
     }
 
     private BackupEngine() {}
@@ -57,7 +59,24 @@ public final class BackupEngine {
      */
     public static List<Entry> backupUris(Context ctx, S3Client s3, List<Uri> uris, Log log)
             throws Exception {
+        return backupUris(ctx, s3, uris, log, false, null);
+    }
+
+    /**
+     * When {@code encrypt} is true every file is encrypted client-side
+     * (Crypto.TBM1, key suffix .tbm) before upload; a passphrase is
+     * required and is never stored. Fails closed: encryption on +
+     * missing/short passphrase = no upload at all.
+     */
+    public static List<Entry> backupUris(Context ctx, S3Client s3, List<Uri> uris, Log log,
+                                         boolean encrypt, char[] passphrase)
+            throws Exception {
         if (uris.isEmpty()) throw new IllegalStateException("No files picked yet.");
+        if (encrypt && (passphrase == null || passphrase.length < 8)) {
+            throw new IllegalStateException(
+                    "Encryption is ON but no passphrase (min 8 characters) was entered. "
+                            + "Nothing was uploaded.");
+        }
         String ts = S3Client.timestamp();
         List<Entry> entries = new ArrayList<>();
         ContentResolver resolver = ctx.getContentResolver();
@@ -83,11 +102,34 @@ public final class BackupEngine {
                 }
                 String sha = S3Client.hex(digest.digest());
                 String key = "devices/" + s3.device + "/files/"
-                        + ts + "-" + S3Client.sanitizeSegment(name);
-                if (log != null) log.log("Uploading " + name + " (" + humanSize(size) + ") -> " + key);
-                s3.putFile(key, tmp, mime, sha);
+                        + ts + "-" + S3Client.sanitizeSegment(name)
+                        + (encrypt ? Crypto.SUFFIX : "");
+                File upload = tmp;
+                File encTmp = null;
+                long storedSize = size;
+                try {
+                    if (encrypt) {
+                        encTmp = File.createTempFile("tb-enc-", ".tmp", ctx.getCacheDir());
+                        storedSize = Crypto.encryptFile(tmp, encTmp, passphrase);
+                        upload = encTmp;
+                        if (log != null) log.log("Encrypted " + name + " (" + humanSize(size)
+                                + " -> " + humanSize(storedSize) + ", AES-256-GCM)");
+                    }
+                    if (log != null) log.log("Uploading " + name + " (" + humanSize(storedSize)
+                            + (encrypt ? ", encrypted" : "") + ") -> " + key);
+                    // Stored-object hash for SigV4; plain hash stays in manifest.
+                    String uploadSha = encrypt ? sha256OfFile(upload) : sha;
+                    s3.putFile(key, upload,
+                            encrypt ? "application/octet-stream" : mime, uploadSha);
+                } finally {
+                    if (encTmp != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        encTmp.delete();
+                    }
+                }
                 Entry e = new Entry();
                 e.key = key; e.name = name; e.size = size; e.sha256 = sha; e.mime = mime;
+                e.encrypted = encrypt; e.storedSize = storedSize;
                 entries.add(e);
                 if (log != null) log.log("  done, sha256 " + sha.substring(0, 12) + "...");
             } finally {
@@ -98,7 +140,9 @@ public final class BackupEngine {
 
         JSONObject manifest = new JSONObject();
         manifest.put("app", "TinyBucket Backup for Android");
-        manifest.put("version", 1);
+        manifest.put("version", 2);
+        manifest.put("encrypted", encrypt);
+        if (encrypt) manifest.put("encryption", Crypto.ALG);
         manifest.put("device", s3.device);
         manifest.put("bucket", s3.bucket);
         manifest.put("createdAt", S3Client.isoNow());
@@ -111,6 +155,8 @@ public final class BackupEngine {
             f.put("size", e.size);
             f.put("sha256", e.sha256);
             f.put("contentType", e.mime);
+            f.put("encrypted", e.encrypted);
+            f.put("storedSize", e.storedSize);
             files.put(f);
         }
         manifest.put("files", files);
@@ -118,6 +164,16 @@ public final class BackupEngine {
         s3.putBytes(manifestKey, manifest.toString(2).getBytes("UTF-8"), "application/json");
         if (log != null) log.log("Manifest uploaded: " + manifestKey);
         return entries;
+    }
+
+    public static String sha256OfFile(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) digest.update(buf, 0, n);
+        }
+        return S3Client.hex(digest.digest());
     }
 
     public static String humanSize(long bytes) {

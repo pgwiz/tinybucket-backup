@@ -2,24 +2,28 @@
 
 **Milestone:** Encryption & keys (21-30)
 **Phase:** AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
-**Status:** ⬜ Not started
+**Status:** ✅ Done (local, pending push/CI) (2026-12-17 overnight)
 
 ## Tasks
-- [ ] Implement: AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (or platform build verified for shells)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-17)
+
+XChaCha20-Poly1305 TBE1 blobs, random 192-bit nonces, AAD-bound to keyed content address; compress-then-encrypt; local+remote integration, swap/tamper/wrong-vault tests.

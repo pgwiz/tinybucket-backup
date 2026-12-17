@@ -1,6 +1,6 @@
 # Phase checklists
 
-One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1–7 and 11–13 done, Android mobile shell (45/46) partial-early.
+One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1–7, 11–13 and 21–30 done (25/29 partial: live escrow upload + external crypto review pending), Android mobile shell (45/46) partial-early with encryption toggle.
 
 - ✅ [Phase 01](phase-01.md) — Workspace scaffold: core+CLI crates, profiles, hybrid key model, local snapshot store, tests, CI
 - ✅ [Phase 02](phase-02.md) — Config file v2: validation, env overrides, per-profile defaults, config doctor command
@@ -22,16 +22,16 @@ One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1�
 - ⬜ [Phase 18](phase-18.md) — Server profile: pre/post backup hooks, database dump integration points
 - ⬜ [Phase 19](phase-19.md) — Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
 - ⬜ [Phase 20](phase-20.md) — Scheduled backups: systemd timer / Task Scheduler / launchd generators
-- ⬜ [Phase 21](phase-21.md) — Argon2id passphrase KDF with parameter tuning and test vectors
-- ⬜ [Phase 22](phase-22.md) — AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
-- ⬜ [Phase 23](phase-23.md) — Recovery key file generation, import, and restore-from-recovery flow
-- ⬜ [Phase 24](phase-24.md) — Key wrapping: per-device keys wrapped by passphrase/recovery/escrow keys
-- ⬜ [Phase 25](phase-25.md) — Optional server escrow: escrow enrolment, retrieval, audit events
-- ⬜ [Phase 26](phase-26.md) — Key rotation: re-wrap without re-uploading chunks
-- ⬜ [Phase 27](phase-27.md) — Passphrase change and recovery-key regeneration flows
-- ⬜ [Phase 28](phase-28.md) — Encrypted manifest option and metadata leakage review
-- ⬜ [Phase 29](phase-29.md) — Threat model document and external crypto design review checklist
-- ⬜ [Phase 30](phase-30.md) — Restore drill command: verify a snapshot end-to-end without writing files
+- ✅ [Phase 21](phase-21.md) — Argon2id passphrase KDF with parameter tuning and test vectors
+- ✅ [Phase 22](phase-22.md) — AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
+- ✅ [Phase 23](phase-23.md) — Recovery key file generation, import, and restore-from-recovery flow
+- ✅ [Phase 24](phase-24.md) — Key wrapping: per-device keys wrapped by passphrase/recovery/escrow keys
+- 🟡 [Phase 25](phase-25.md) — Optional server escrow: escrow enrolment, retrieval, audit events
+- ✅ [Phase 26](phase-26.md) — Key rotation: re-wrap without re-uploading chunks
+- ✅ [Phase 27](phase-27.md) — Passphrase change and recovery-key regeneration flows
+- ✅ [Phase 28](phase-28.md) — Encrypted manifest option and metadata leakage review
+- 🟡 [Phase 29](phase-29.md) — Threat model document and external crypto design review checklist
+- ✅ [Phase 30](phase-30.md) — Restore drill command: verify a snapshot end-to-end without writing files
 - ⬜ [Phase 31](phase-31.md) — Integrity scrubber: scheduled chunk verification, corruption reporting
 - ⬜ [Phase 32](phase-32.md) — Self-update: signed release check and update command
 - ⬜ [Phase 33](phase-33.md) — Structured logging, log rotation, verbose/quiet modes

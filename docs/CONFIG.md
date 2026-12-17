@@ -71,7 +71,9 @@ dropped on save; duplicate keys are a parse error), no sources,
 store_dir not created yet, missing recovery key file.
 
 No secrets belong in the config file or this repository. S3 credentials
-come from the environment only (docs/REMOTE.md); passphrases and keys
-are handled by the encryption phases (21-30), never stored here.
-**Encryption is not implemented yet** — backups are compressed and
-hash-verified but readable by anyone with store/bucket access.
+and passphrases come from the environment/file only (docs/REMOTE.md,
+docs/ENCRYPTION.md); `passphrase`/`recovery_key`/`escrow_secret` keys
+are rejected here. `encryption = true|false` (env
+`TB_BACKUP_ENCRYPTION`) controls client-side encryption for new
+snapshots; `doctor` warns when it is off and errors when it is on
+but `keys.toml` is missing.

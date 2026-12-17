@@ -1,18 +1,22 @@
-# Local chunk store (Phases 4-7)
+# Local chunk store (Phases 4-7, encryption 21-30)
 
-> **WARNING — not encrypted.** Chunks are compressed and SHA-256
-> verified, but anyone who can read the store directory (or the
-> remote bucket) can read backup contents. Client-side encryption is
-> Phases 21-30. Do not back up sensitive data yet.
+> **Encryption is opt-in** (`init --encrypt` / `keys init`, see
+> [ENCRYPTION.md](ENCRYPTION.md)). Without it, anyone who can read
+> the store directory (or the remote bucket) can read backup
+> contents.
 
 ## Layout
 
 ```
 <store>/
   devices.toml                  device registry (Phase 3)
-  snapshots/<snapshot-id>/manifest.txt
-  chunks/<sha256-hex>           content-addressed chunk blobs, shared
-                                (deduplicated) across all snapshots
+  keys.toml                     wrapped key slots (encrypted stores)
+  keys-audit.log                key-operation audit events
+  snapshots/<snapshot-id>/manifest.txt   (format 3 envelope when encrypted)
+  chunks/<address-hex>          content-addressed chunk blobs, shared
+                                (deduplicated) across all snapshots;
+                                address = SHA-256 (plaintext) or
+                                HMAC-SHA256 keyed (encrypted)
 ```
 
 Legacy Phase 1-3 snapshots (`snapshots/<id>/files/...` copies with
@@ -78,7 +82,9 @@ sha256(plain) 32 bytes | payload
 
 The blob is self-verifying: decoding checks length and SHA-256, so
 corrupt or swapped chunks are detected on every read. Compression
-is **not** encryption — see the warning above.
+is **not** encryption. Encrypted chunks use the `TBE1` blob format
+(compress-then-XChaCha20-Poly1305, random nonce, AAD-bound to the
+chunk address) — see [ENCRYPTION.md](ENCRYPTION.md).
 
 ## Config keys
 

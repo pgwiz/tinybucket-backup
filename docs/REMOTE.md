@@ -1,9 +1,9 @@
-# TinyBucket remote store (Phases 11-13)
+# TinyBucket remote store (Phases 11-13, encryption 21-30)
 
-> **WARNING — not encrypted.** Pushed chunks are compressed and
-> hash-verified, but anyone with bucket access can read them.
-> Client-side encryption is Phases 21-30. Use a **private** bucket
-> and do not push sensitive data yet.
+> With encryption on, pushed chunks + manifests are ciphertext and
+> the wrapped `keys/keys.toml` syncs alongside them (see
+> [ENCRYPTION.md](ENCRYPTION.md)). Without encryption, anyone with
+> bucket access can read backups — use a **private** bucket.
 
 Minimal S3-compatible client (path-style addressing, SigV4 header
 signing): PUT/GET/HEAD/LIST (ListObjectsV2 with continuation
