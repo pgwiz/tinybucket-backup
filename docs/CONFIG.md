@@ -8,8 +8,14 @@ version = 2
 profile = "server"            # server | personal
 device_name = "oracle-51"
 store_dir = "/mnt/volume/tb"
-endpoint = "https://bucket.example"  # TinyBucket, used from Phase 11
+endpoint = "https://s3.example.com"  # TinyBucket S3 (docs/REMOTE.md)
 bucket = "backups"
+s3_region = "us-east-1"        # optional
+s3_prefix = "tinybucket-backup" # optional key prefix
+chunk_min_bytes = 65536        # content-defined chunking (docs/STORE.md)
+chunk_avg_bytes = 262144
+chunk_max_bytes = 1048576
+compression_level = 6          # DEFLATE 0-9, 0 = off
 keep_snapshots = 30
 verify_on_backup = true
 follow_symlinks = false
@@ -30,14 +36,20 @@ sources = [
 | verify_on_backup | true | true |
 | follow_symlinks | false | false |
 | bandwidth_limit_kbps | unlimited | unlimited |
+| chunk min/avg/max | 64K/256K/1M | 64K/256K/1M |
+| compression_level | 6 | 3 |
 
 ## Environment overrides
 
 Any `TB_BACKUP_*` variable overrides the file for that run (never written
 back): `PROFILE`, `DEVICE_NAME`, `STORE_DIR`, `ENDPOINT`, `BUCKET`,
 `ESCROW`, `KEEP_SNAPSHOTS`, `VERIFY_ON_BACKUP`, `FOLLOW_SYMLINKS`,
-`BANDWIDTH_LIMIT_KBPS`, and `SOURCES` (OS path-list separated, `:` on
-Unix, `;` on Windows). Example:
+`BANDWIDTH_LIMIT_KBPS`, `CHUNK_MIN_BYTES`, `CHUNK_AVG_BYTES`,
+`CHUNK_MAX_BYTES`, `COMPRESSION_LEVEL`, `S3_REGION`, `S3_PREFIX`, and
+`SOURCES` (OS path-list separated, `:` on Unix, `;` on Windows).
+S3 credentials are separate and env-only: `TB_BACKUP_S3_ACCESS_KEY`
+and `TB_BACKUP_S3_SECRET_KEY` — putting credential keys in the config
+file is a parse error. Example:
 
 ```sh
 TB_BACKUP_KEEP_SNAPSHOTS=7 tb-backup doctor
@@ -58,5 +70,8 @@ endpoint/bucket, duplicate/unknown keys (unknown keys are ignored and
 dropped on save; duplicate keys are a parse error), no sources,
 store_dir not created yet, missing recovery key file.
 
-No secrets belong in the config file or this repository. Passphrases and
-keys are handled by the encryption phases (21-30), never stored here.
+No secrets belong in the config file or this repository. S3 credentials
+come from the environment only (docs/REMOTE.md); passphrases and keys
+are handled by the encryption phases (21-30), never stored here.
+**Encryption is not implemented yet** — backups are compressed and
+hash-verified but readable by anyone with store/bucket access.

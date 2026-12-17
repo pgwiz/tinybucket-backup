@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Blue bucket with a white up-arrow: backup to TinyBucket. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#0B5CAB"
+        android:pathData="M0,0h108v108h-108z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,38 L84,38 L78,86 Q77.5,90 73,90 L35,90 Q30.5,90 30,86 Z" />
+    <path
+        android:fillColor="#0B5CAB"
+        android:pathData="M54,48 L66,62 L58,62 L58,80 L50,80 L50,62 L42,62 Z" />
+    <path
+        android:fillColor="#BBDEFB"
+        android:pathData="M20,30 L88,30 Q90,30 90,33 L90,36 Q90,38 88,38 L20,38 Q18,38 18,36 L18,33 Q18,30 20,30 Z" />
+</vector>

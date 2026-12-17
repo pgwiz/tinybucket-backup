@@ -1,15 +1,15 @@
 //! TinyBucket Backup core engine.
 //!
-//! Phase 1-3: local snapshot store, config v2 (validation, env overrides,
-//! device identity/registry,
-//! per-profile defaults, doctor), profiles (server/personal),
-//! hybrid key model types, and a `SnapshotStore` trait that the
-//! TinyBucket S3 backend will implement in a later phase.
+//! Phases 1-7 + 11-13: local snapshot store, config v2 (validation, env
+//! overrides, per-profile defaults, doctor), device identity/registry,
+//! content-defined chunking, SHA-256 content addressing, deduplicating
+//! chunk store with refcount/GC, DEFLATE chunk compression, and a
+//! minimal TinyBucket S3 remote store (SigV4, push/pull/list/restore).
 //!
-//! No cryptography is implemented yet. Hashing here is a non-cryptographic
-//! placeholder for change detection only and must not be relied on for
-//! integrity or security. Real encryption (Argon2id KDF + AEAD) lands in
-//! the encryption phases of docs/PHASE-PLAN.md.
+//! WARNING: encryption is NOT implemented yet (Phases 21-30). Chunks
+//! are compressed and hash-verified, but anyone who can read the local
+//! store or the bucket can read backup contents. Do not use early
+//! builds for sensitive data. See docs/STORE.md and docs/REMOTE.md.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +17,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod chunking;
+pub mod compression;
+pub mod s3;
+
+pub use chunking::{chunk_data, chunk_ranges, ChunkRef, ChunkerConfig};
+pub use compression::{compression_ratio, Codec};
+pub use s3::{
+    HealthReport, S3Client, S3Config, S3Credentials, S3Object, TinyBucketStore, TransferStats,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -26,6 +36,10 @@ pub enum Error {
     InvalidConfig(String),
     NotFound(String),
     NotImplemented(&'static str),
+    /// Hash/length verification failed (corrupt or swapped data).
+    Integrity(String),
+    /// Remote (S3) request failed. Never contains credentials.
+    Remote(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +49,8 @@ impl fmt::Display for Error {
             Error::InvalidConfig(m) => write!(f, "invalid config: {m}"),
             Error::NotFound(m) => write!(f, "not found: {m}"),
             Error::NotImplemented(m) => write!(f, "not implemented yet: {m}"),
+            Error::Integrity(m) => write!(f, "integrity check failed: {m}"),
+            Error::Remote(m) => write!(f, "remote store error: {m}"),
         }
     }
 }
@@ -85,12 +101,20 @@ impl Profile {
                 verify_on_backup: true,
                 follow_symlinks: false,
                 bandwidth_limit_kbps: None,
+                chunk_min_bytes: 64 * 1024,
+                chunk_avg_bytes: 256 * 1024,
+                chunk_max_bytes: 1024 * 1024,
+                compression_level: 6,
             },
             Profile::Personal => ProfileDefaults {
                 keep_snapshots: 90,
                 verify_on_backup: true,
                 follow_symlinks: false,
                 bandwidth_limit_kbps: None,
+                chunk_min_bytes: 64 * 1024,
+                chunk_avg_bytes: 256 * 1024,
+                chunk_max_bytes: 1024 * 1024,
+                compression_level: 3,
             },
         }
     }
@@ -104,6 +128,11 @@ pub struct ProfileDefaults {
     pub verify_on_backup: bool,
     pub follow_symlinks: bool,
     pub bandwidth_limit_kbps: Option<u64>,
+    pub chunk_min_bytes: usize,
+    pub chunk_avg_bytes: usize,
+    pub chunk_max_bytes: usize,
+    /// DEFLATE level 0-9 (0 = store uncompressed).
+    pub compression_level: u32,
 }
 
 impl EscrowPolicy {
@@ -171,8 +200,15 @@ pub struct Config {
     pub device_id: Option<String>,
     pub sources: Vec<PathBuf>,
     pub store_dir: PathBuf,
-    pub endpoint: Option<String>, // TinyBucket endpoint, later phases
+    pub endpoint: Option<String>, // TinyBucket S3 endpoint (Phase 11)
     pub bucket: Option<String>,
+    pub s3_region: Option<String>,
+    pub s3_prefix: Option<String>,
+    pub chunk_min_bytes: usize,
+    pub chunk_avg_bytes: usize,
+    pub chunk_max_bytes: usize,
+    /// DEFLATE level 0-9 (0 = no compression).
+    pub compression_level: u32,
     pub keep_snapshots: u32,
     pub verify_on_backup: bool,
     pub follow_symlinks: bool,
@@ -219,6 +255,12 @@ impl Config {
             store_dir,
             endpoint: None,
             bucket: None,
+            s3_region: None,
+            s3_prefix: None,
+            chunk_min_bytes: d.chunk_min_bytes,
+            chunk_avg_bytes: d.chunk_avg_bytes,
+            chunk_max_bytes: d.chunk_max_bytes,
+            compression_level: d.compression_level,
             keep_snapshots: d.keep_snapshots,
             verify_on_backup: d.verify_on_backup,
             follow_symlinks: d.follow_symlinks,
@@ -249,6 +291,16 @@ impl Config {
         if let Some(b) = &self.bucket {
             s.push_str(&format!("bucket = \"{}\"\n", escape(b)));
         }
+        if let Some(r) = &self.s3_region {
+            s.push_str(&format!("s3_region = \"{}\"\n", escape(r)));
+        }
+        if let Some(p) = &self.s3_prefix {
+            s.push_str(&format!("s3_prefix = \"{}\"\n", escape(p)));
+        }
+        s.push_str(&format!("chunk_min_bytes = {}\n", self.chunk_min_bytes));
+        s.push_str(&format!("chunk_avg_bytes = {}\n", self.chunk_avg_bytes));
+        s.push_str(&format!("chunk_max_bytes = {}\n", self.chunk_max_bytes));
+        s.push_str(&format!("compression_level = {}\n", self.compression_level));
         s.push_str(&format!("keep_snapshots = {}\n", self.keep_snapshots));
         s.push_str(&format!("verify_on_backup = {}\n", self.verify_on_backup));
         s.push_str(&format!("follow_symlinks = {}\n", self.follow_symlinks));
@@ -273,8 +325,16 @@ impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
         const KNOWN: &[&str] = &[
             "version", "profile", "device_name", "device_id", "store_dir", "endpoint", "bucket",
-            "keep_snapshots", "verify_on_backup", "follow_symlinks",
+            "s3_region", "s3_prefix", "chunk_min_bytes", "chunk_avg_bytes", "chunk_max_bytes",
+            "compression_level", "keep_snapshots", "verify_on_backup", "follow_symlinks",
             "bandwidth_limit_kbps", "escrow", "recovery_key_file", "sources",
+        ];
+        // Credentials are env-only (TB_BACKUP_S3_ACCESS_KEY /
+        // TB_BACKUP_S3_SECRET_KEY); refuse them in the config file so
+        // they cannot leak via a committed/shared config.
+        const SECRET_KEYS: &[&str] = &[
+            "access_key", "secret_key", "s3_access_key", "s3_secret_key",
+            "aws_access_key_id", "aws_secret_access_key", "password",
         ];
         let mut kv: BTreeMap<String, String> = BTreeMap::new();
         let mut unknown_keys = Vec::new();
@@ -300,6 +360,11 @@ impl Config {
                 )));
             };
             let (k, v) = (k.trim(), strip_comment(v.trim()));
+            if SECRET_KEYS.contains(&k) {
+                return Err(Error::InvalidConfig(format!(
+                    "'{k}' must not be in the config file; set TB_BACKUP_S3_ACCESS_KEY / TB_BACKUP_S3_SECRET_KEY in the environment"
+                )));
+            }
             if !KNOWN.contains(&k) {
                 unknown_keys.push(k.to_string());
                 continue;
@@ -346,6 +411,24 @@ impl Config {
         cfg.sources = sources;
         cfg.endpoint = get_str("endpoint").filter(|s| !s.is_empty());
         cfg.bucket = get_str("bucket").filter(|s| !s.is_empty());
+        cfg.s3_region = get_str("s3_region").filter(|s| !s.is_empty());
+        cfg.s3_prefix = get_str("s3_prefix").filter(|s| !s.is_empty());
+        for (key, slot) in [
+            ("chunk_min_bytes", &mut cfg.chunk_min_bytes),
+            ("chunk_avg_bytes", &mut cfg.chunk_avg_bytes),
+            ("chunk_max_bytes", &mut cfg.chunk_max_bytes),
+        ] {
+            if let Some(v) = kv.get(key) {
+                *slot = v.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("{key} must be a number, got '{v}'"))
+                })?;
+            }
+        }
+        if let Some(v) = kv.get("compression_level") {
+            cfg.compression_level = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("compression_level must be a number, got '{v}'"))
+            })?;
+        }
         if let Some(v) = kv.get("keep_snapshots") {
             cfg.keep_snapshots = v.parse().map_err(|_| {
                 Error::InvalidConfig(format!("keep_snapshots must be a number, got '{v}'"))
@@ -374,7 +457,11 @@ impl Config {
     /// variables that were applied, in a stable order. Supported:
     /// PROFILE, DEVICE_NAME, DEVICE_ID, STORE_DIR, ENDPOINT, BUCKET, ESCROW,
     /// KEEP_SNAPSHOTS, VERIFY_ON_BACKUP, FOLLOW_SYMLINKS,
-    /// BANDWIDTH_LIMIT_KBPS, SOURCES (OS path-list separated).
+    /// BANDWIDTH_LIMIT_KBPS, SOURCES (OS path-list separated),
+    /// CHUNK_MIN_BYTES, CHUNK_AVG_BYTES, CHUNK_MAX_BYTES,
+    /// COMPRESSION_LEVEL, S3_REGION, S3_PREFIX.
+    /// S3 credentials (TB_BACKUP_S3_ACCESS_KEY/SECRET_KEY) are read by
+    /// the S3 layer only and are never stored on Config.
     pub fn apply_env_overrides(&mut self) -> Result<Vec<String>> {
         self.apply_env_overrides_from(std::env::vars())
     }
@@ -432,7 +519,39 @@ impl Config {
         if let Some(v) = take("TB_BACKUP_SOURCES") {
             self.sources = std::env::split_paths(&v).collect();
         }
+        for (name, slot) in [
+            ("TB_BACKUP_CHUNK_MIN_BYTES", &mut self.chunk_min_bytes),
+            ("TB_BACKUP_CHUNK_AVG_BYTES", &mut self.chunk_avg_bytes),
+            ("TB_BACKUP_CHUNK_MAX_BYTES", &mut self.chunk_max_bytes),
+        ] {
+            if let Some(v) = take(name) {
+                *slot = v.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("{name} must be a number, got '{v}'"))
+                })?;
+            }
+        }
+        if let Some(v) = take("TB_BACKUP_COMPRESSION_LEVEL") {
+            self.compression_level = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!(
+                    "TB_BACKUP_COMPRESSION_LEVEL must be a number, got '{v}'"
+                ))
+            })?;
+        }
+        if let Some(v) = take("TB_BACKUP_S3_REGION") {
+            self.s3_region = Some(v);
+        }
+        if let Some(v) = take("TB_BACKUP_S3_PREFIX") {
+            self.s3_prefix = Some(v);
+        }
         Ok(applied)
+    }
+
+    pub fn chunker_config(&self) -> ChunkerConfig {
+        ChunkerConfig {
+            min: self.chunk_min_bytes,
+            avg: self.chunk_avg_bytes,
+            max: self.chunk_max_bytes,
+        }
     }
 
     /// Pure validation (no filesystem access). Doctor adds FS checks.
@@ -506,6 +625,29 @@ impl Config {
                     "must be 3-63 chars of lowercase letters, digits and hyphens, starting/ending alphanumeric",
                 ));
             }
+        }
+        if let Err(e) = self.chunker_config().validate() {
+            issues.push(ConfigIssue::error("chunking", e.to_string()));
+        }
+        if self.compression_level > 9 {
+            issues.push(ConfigIssue::error(
+                "compression_level",
+                "must be 0-9 (0 = no compression)",
+            ));
+        }
+        if let Some(prefix) = &self.s3_prefix {
+            if prefix.starts_with('/') || prefix.split('/').any(|p| p == "..") {
+                issues.push(ConfigIssue::error(
+                    "s3_prefix",
+                    "must be a relative key prefix without '..'",
+                ));
+            }
+        }
+        if self.endpoint.is_some() != self.bucket.is_some() {
+            issues.push(ConfigIssue::warning(
+                "endpoint",
+                "endpoint and bucket should be set together for remote backup",
+            ));
         }
         if self.keys.escrow == EscrowPolicy::ServerEscrow
             && (self.endpoint.is_none() || self.bucket.is_none())
@@ -1030,8 +1172,12 @@ impl DeviceRegistry {
 pub struct FileEntry {
     pub relative_path: PathBuf,
     pub size: u64,
-    /// Non-cryptographic placeholder hash (change detection only).
+    /// `sha256:<hex>` of the whole file (Phase 5). Legacy manifests
+    /// carry `fnv1a:<hex>`; those still parse and verify, but new
+    /// backups always write SHA-256.
     pub hash: String,
+    /// Chunk index (Phase 4). Empty on legacy manifests and empty files.
+    pub chunks: Vec<ChunkRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1050,65 +1196,404 @@ impl Snapshot {
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+    /// Unique chunk hashes referenced by this snapshot.
+    pub fn unique_chunk_hashes(&self) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for file in &self.files {
+            for chunk in &file.chunks {
+                if !seen.contains(&chunk.hash) {
+                    seen.push(chunk.hash.clone());
+                }
+            }
+        }
+        seen
+    }
 }
 
-/// Storage backend. Phase 1 ships `LocalStore`; TinyBucket S3 upload
-/// implements this trait in the remote-store phases.
+/// Storage backend. `LocalStore` (dedup chunk store) and
+/// `TinyBucketStore` (S3, in `s3.rs`) implement this trait.
 pub trait SnapshotStore {
     fn put_snapshot(&self, snapshot: &Snapshot, source_root: &Path) -> Result<()>;
     fn list_snapshots(&self) -> Result<Vec<Snapshot>>;
     fn restore(&self, snapshot_id: &str, dest: &Path) -> Result<usize>;
 }
 
-/// TinyBucket (S3-compatible) backend stub. Clear TODO: implement SigV4
-/// upload/download, multipart and presigned URLs in Phases 11-15.
-pub struct TinyBucketStore {
-    pub endpoint: String,
-    pub bucket: String,
+/// Outcome of a local backup (Phases 6-7 reporting).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupStats {
+    pub snapshot_id: String,
+    pub files: usize,
+    pub plain_bytes: u64,
+    /// Chunk references across all files (with duplicates).
+    pub chunk_refs: usize,
+    pub chunks_unique: usize,
+    pub chunks_new: usize,
+    /// Unique chunks already in the store (deduplicated).
+    pub chunks_deduped: usize,
+    /// Bytes written for new chunks (compressed blobs incl. headers).
+    pub stored_bytes_new: u64,
+    /// Bytes the snapshot's unique chunks occupy in the store.
+    pub stored_bytes_referenced: u64,
 }
-impl SnapshotStore for TinyBucketStore {
-    fn put_snapshot(&self, _s: &Snapshot, _r: &Path) -> Result<()> {
-        Err(Error::NotImplemented(
-            "TinyBucket S3 upload (Phase 11-15); use local store in Phase 1",
-        ))
+
+impl BackupStats {
+    /// plain / referenced-stored; >1 means dedup+compression saved space.
+    pub fn ratio(&self) -> f64 {
+        compression::compression_ratio(self.plain_bytes, self.stored_bytes_referenced)
     }
-    fn list_snapshots(&self) -> Result<Vec<Snapshot>> {
-        Err(Error::NotImplemented("TinyBucket S3 list (Phase 11-15)"))
-    }
-    fn restore(&self, _id: &str, _d: &Path) -> Result<usize> {
-        Err(Error::NotImplemented("TinyBucket S3 restore (Phase 11-15)"))
+    pub fn dedup_saved_bytes(&self) -> u64 {
+        self.stored_bytes_referenced.saturating_sub(self.stored_bytes_new)
     }
 }
 
-/// Local filesystem snapshot store: `<dir>/snapshots/<id>/manifest.txt`
-/// plus copied files under `<dir>/snapshots/<id>/files/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub referenced_chunks: usize,
+    pub present_chunks: usize,
+    /// (hash, stored bytes) not referenced by any snapshot manifest.
+    pub unreferenced: Vec<(String, u64)>,
+    pub reclaimable_bytes: u64,
+    pub deleted_chunks: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub snapshots: usize,
+    pub files: usize,
+    pub chunks_checked: usize,
+    pub plain_bytes: u64,
+    pub errors: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Local filesystem store:
+/// `<dir>/snapshots/<id>/manifest.txt` (format v2, chunk index) and
+/// content-addressed `<dir>/chunks/<sha256>` blobs shared (deduped)
+/// across snapshots. Legacy snapshots with copied files under
+/// `snapshots/<id>/files/` still list and restore.
 pub struct LocalStore {
     pub dir: PathBuf,
+    pub chunker: ChunkerConfig,
+    pub compression_level: u32,
 }
 
 impl LocalStore {
     pub fn new(dir: PathBuf) -> Self {
-        LocalStore { dir }
+        LocalStore { dir, chunker: ChunkerConfig::default(), compression_level: 6 }
+    }
+    pub fn from_config(cfg: &Config) -> Self {
+        LocalStore {
+            dir: cfg.store_dir.clone(),
+            chunker: cfg.chunker_config(),
+            compression_level: cfg.compression_level,
+        }
+    }
+    pub fn with_options(dir: PathBuf, chunker: ChunkerConfig, compression_level: u32) -> Self {
+        LocalStore { dir, chunker, compression_level }
     }
     fn snapshots_dir(&self) -> PathBuf {
         self.dir.join("snapshots")
+    }
+    pub fn chunks_dir(&self) -> PathBuf {
+        self.dir.join("chunks")
+    }
+    pub fn chunk_path(&self, hash: &str) -> Result<PathBuf> {
+        if hash.len() != 64
+            || !hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err(Error::InvalidConfig(format!("invalid chunk hash '{hash}'")));
+        }
+        Ok(self.chunks_dir().join(hash))
+    }
+    pub fn has_chunk(&self, hash: &str) -> bool {
+        self.chunk_path(hash).map(|p| p.exists()).unwrap_or(false)
+    }
+    pub fn read_chunk_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        let path = self.chunk_path(hash)?;
+        fs::read(&path).map_err(|_| Error::NotFound(format!("chunk {hash} in local store")))
+    }
+    /// Store a chunk blob (verified first). Returns true if written,
+    /// false if already present (dedup hit). Writes are atomic via a
+    /// temp file + rename so a crash cannot leave a partial chunk
+    /// under its content address.
+    pub fn write_chunk_blob(&self, hash: &str, blob: &[u8]) -> Result<bool> {
+        let path = self.chunk_path(hash)?;
+        if path.exists() {
+            return Ok(false);
+        }
+        compression::decode_chunk_blob(blob, Some(hash))?;
+        fs::create_dir_all(self.chunks_dir())?;
+        let tmp = self.chunks_dir().join(format!(".tmp-{hash}-{}", std::process::id()));
+        fs::write(&tmp, blob)?;
+        match fs::rename(&tmp, &path) {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                if path.exists() {
+                    Ok(false) // lost a race with a concurrent writer
+                } else {
+                    Err(Error::Io(e))
+                }
+            }
+        }
+    }
+
+    fn check_snapshot_id(id: &str) -> Result<()> {
+        if id.is_empty()
+            || id.contains("..")
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        {
+            return Err(Error::InvalidConfig(format!("invalid snapshot id '{id}'")));
+        }
+        Ok(())
+    }
+
+    pub fn get_snapshot(&self, snapshot_id: &str) -> Result<Snapshot> {
+        Self::check_snapshot_id(snapshot_id)?;
+        let manifest = self.snapshots_dir().join(snapshot_id).join("manifest.txt");
+        if !manifest.exists() {
+            return Err(Error::NotFound(format!("snapshot {snapshot_id}")));
+        }
+        parse_manifest(&fs::read_to_string(manifest)?)
+    }
+
+    pub fn write_manifest(&self, snapshot: &Snapshot) -> Result<()> {
+        Self::check_snapshot_id(&snapshot.id)?;
+        let base = self.snapshots_dir().join(&snapshot.id);
+        fs::create_dir_all(&base)?;
+        fs::write(base.join("manifest.txt"), manifest_text(snapshot))?;
+        Ok(())
+    }
+
+    /// Back up `snapshot`'s files from `source_root`: chunk, hash,
+    /// compress and dedup into `chunks/<sha256>`, then write the
+    /// manifest last (a crash mid-backup leaves only unreferenced
+    /// chunks for GC, never a half-visible snapshot).
+    pub fn put_snapshot_with_stats(
+        &self,
+        snapshot: &Snapshot,
+        source_root: &Path,
+    ) -> Result<BackupStats> {
+        self.chunker.validate()?;
+        let mut finalized = snapshot.clone();
+        let mut stats = BackupStats {
+            snapshot_id: snapshot.id.clone(),
+            files: snapshot.files.len(),
+            ..Default::default()
+        };
+        let codec_name = if self.compression_level == 0 { "none" } else { "deflate" };
+        let mut counted: Vec<String> = Vec::new();
+        for file in &mut finalized.files {
+            let bytes = fs::read(source_root.join(&file.relative_path))?;
+            file.size = bytes.len() as u64;
+            file.hash = format!("sha256:{}", sha256_hex(&bytes));
+            stats.plain_bytes += file.size;
+            let mut refs = chunk_data(&bytes, &self.chunker, codec_name);
+            for chunk in &mut refs {
+                stats.chunk_refs += 1;
+                let plain =
+                    &bytes[chunk.offset as usize..(chunk.offset + chunk.length) as usize];
+                let (hash, used, blob) =
+                    compression::encode_chunk_blob(plain, self.compression_level)?;
+                debug_assert_eq!(hash, chunk.hash);
+                chunk.codec = used.as_str().to_string();
+                chunk.stored_length = blob.len() as u64;
+                if counted.contains(&chunk.hash) {
+                    continue;
+                }
+                counted.push(chunk.hash.clone());
+                stats.chunks_unique += 1;
+                stats.stored_bytes_referenced += blob.len() as u64;
+                if self.write_chunk_blob(&chunk.hash, &blob)? {
+                    stats.chunks_new += 1;
+                    stats.stored_bytes_new += blob.len() as u64;
+                } else {
+                    stats.chunks_deduped += 1;
+                    // Manifest must describe the blob actually stored,
+                    // which may predate a compression-level change.
+                    let existing = self.read_chunk_blob(&chunk.hash)?;
+                    let header = compression::blob_header(&existing)?;
+                    chunk.codec = header.codec.as_str().to_string();
+                    chunk.stored_length = existing.len() as u64;
+                }
+            }
+            file.chunks = refs;
+        }
+        // Re-putting an id replaces it; drop any legacy copied files.
+        let legacy_files = self.snapshots_dir().join(&finalized.id).join("files");
+        if legacy_files.exists() {
+            fs::remove_dir_all(&legacy_files)?;
+        }
+        self.write_manifest(&finalized)?;
+        Ok(stats)
+    }
+
+    /// Reference counts per chunk hash across all snapshot manifests.
+    pub fn chunk_refcounts(&self) -> Result<BTreeMap<String, usize>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for snapshot in self.list_snapshots()? {
+            for file in &snapshot.files {
+                for chunk in &file.chunks {
+                    *counts.entry(chunk.hash.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Garbage-collect chunks no manifest references. Dry-run by
+    /// default at the CLI; `dry_run=false` deletes them.
+    pub fn gc(&self, dry_run: bool) -> Result<GcReport> {
+        let referenced = self.chunk_refcounts()?;
+        let mut report = GcReport {
+            dry_run,
+            referenced_chunks: referenced.len(),
+            ..Default::default()
+        };
+        let dir = self.chunks_dir();
+        if dir.exists() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.len() != 64 || !name.chars().all(|c| c.is_ascii_hexdigit()) {
+                    continue; // temp files / foreign files: leave alone
+                }
+                report.present_chunks += 1;
+                if !referenced.contains_key(&name) {
+                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    report.reclaimable_bytes += bytes;
+                    report.unreferenced.push((name, bytes));
+                }
+            }
+        }
+        report.unreferenced.sort();
+        if !dry_run {
+            for (hash, _) in &report.unreferenced {
+                fs::remove_file(self.chunk_path(hash)?)?;
+                report.deleted_chunks += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Verify one snapshot end to end: every chunk present, decodes,
+    /// hashes to its content address; every file reassembles to its
+    /// recorded hash. Errors are collected, not fail-fast.
+    pub fn verify_snapshot(&self, snapshot_id: &str) -> Result<VerifyReport> {
+        let snapshot = self.get_snapshot(snapshot_id)?;
+        Ok(self.verify_one(&snapshot))
+    }
+
+    pub fn verify_all(&self) -> Result<VerifyReport> {
+        let mut total = VerifyReport::default();
+        for snapshot in self.list_snapshots()? {
+            let one = self.verify_one(&snapshot);
+            total.snapshots += one.snapshots;
+            total.files += one.files;
+            total.chunks_checked += one.chunks_checked;
+            total.plain_bytes += one.plain_bytes;
+            total.errors.extend(one.errors);
+        }
+        Ok(total)
+    }
+
+    fn verify_one(&self, snapshot: &Snapshot) -> VerifyReport {
+        let mut report = VerifyReport { snapshots: 1, ..Default::default() };
+        let mut checked: Vec<String> = Vec::new();
+        for file in &snapshot.files {
+            report.files += 1;
+            report.plain_bytes += file.size;
+            match self.read_file_bytes(snapshot, file, &mut checked) {
+                Ok(bytes) => {
+                    if let Err(e) = verify_file_hash(file, &bytes) {
+                        report.errors.push(format!(
+                            "{} {}: {e}",
+                            snapshot.id,
+                            file.relative_path.display()
+                        ));
+                    }
+                }
+                Err(e) => report.errors.push(format!(
+                    "{} {}: {e}",
+                    snapshot.id,
+                    file.relative_path.display()
+                )),
+            }
+        }
+        report.chunks_checked = checked.len();
+        report
+    }
+
+    /// Reassemble one file from chunks (or legacy copied file),
+    /// verifying chunk hashes. Records unique chunks in `checked`.
+    fn read_file_bytes(
+        &self,
+        snapshot: &Snapshot,
+        file: &FileEntry,
+        checked: &mut Vec<String>,
+    ) -> Result<Vec<u8>> {
+        if file.chunks.is_empty() && file.size > 0 {
+            // Legacy pre-Phase-4 snapshot: copied file tree.
+            let path = self
+                .snapshots_dir()
+                .join(&snapshot.id)
+                .join("files")
+                .join(&file.relative_path);
+            return fs::read(&path).map_err(|_| {
+                Error::NotFound(format!(
+                    "legacy file {} in snapshot {}",
+                    file.relative_path.display(),
+                    snapshot.id
+                ))
+            });
+        }
+        let mut plain = Vec::with_capacity(file.size as usize);
+        let mut expected_offset = 0u64;
+        for chunk in &file.chunks {
+            if chunk.offset != expected_offset {
+                return Err(Error::Integrity(format!(
+                    "chunk index gap in {}: expected offset {expected_offset}, got {}",
+                    file.relative_path.display(),
+                    chunk.offset
+                )));
+            }
+            expected_offset += chunk.length;
+            let blob = self.read_chunk_blob(&chunk.hash)?;
+            let decoded = compression::decode_chunk_blob(&blob, Some(&chunk.hash))?;
+            if decoded.len() as u64 != chunk.length {
+                return Err(Error::Integrity(format!(
+                    "chunk {} length {} != index {}",
+                    chunk.hash,
+                    decoded.len(),
+                    chunk.length
+                )));
+            }
+            if !checked.contains(&chunk.hash) {
+                checked.push(chunk.hash.clone());
+            }
+            plain.extend_from_slice(&decoded);
+        }
+        if plain.len() as u64 != file.size {
+            return Err(Error::Integrity(format!(
+                "{} reassembled {} bytes, manifest says {}",
+                file.relative_path.display(),
+                plain.len(),
+                file.size
+            )));
+        }
+        Ok(plain)
     }
 }
 
 impl SnapshotStore for LocalStore {
     fn put_snapshot(&self, snapshot: &Snapshot, source_root: &Path) -> Result<()> {
-        let base = self.snapshots_dir().join(&snapshot.id);
-        let files_dir = base.join("files");
-        fs::create_dir_all(&files_dir)?;
-        for entry in &snapshot.files {
-            let from = source_root.join(&entry.relative_path);
-            let to = files_dir.join(&entry.relative_path);
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&from, &to)?;
-        }
-        fs::write(base.join("manifest.txt"), manifest_text(snapshot))?;
+        self.put_snapshot_with_stats(snapshot, source_root)?;
         Ok(())
     }
 
@@ -1129,29 +1614,49 @@ impl SnapshotStore for LocalStore {
     }
 
     fn restore(&self, snapshot_id: &str, dest: &Path) -> Result<usize> {
-        let base = self.snapshots_dir().join(snapshot_id);
-        let manifest = base.join("manifest.txt");
-        if !manifest.exists() {
-            return Err(Error::NotFound(format!("snapshot {snapshot_id}")));
-        }
-        let snap = parse_manifest(&fs::read_to_string(manifest)?)?;
+        let snapshot = self.get_snapshot(snapshot_id)?;
+        let mut checked = Vec::new();
         let mut count = 0;
-        for entry in &snap.files {
-            let from = base.join("files").join(&entry.relative_path);
-            let to = dest.join(&entry.relative_path);
+        for file in &snapshot.files {
+            let bytes = self.read_file_bytes(&snapshot, file, &mut checked)?;
+            verify_file_hash(file, &bytes)?;
+            let to = safe_join(dest, &file.relative_path)?;
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&from, &to)?;
+            fs::write(&to, &bytes)?;
             count += 1;
         }
         Ok(count)
     }
 }
 
-fn manifest_text(s: &Snapshot) -> String {
+/// Join `relative` under `dest`, rejecting absolute paths and `..`
+/// components (a hostile/corrupt manifest must not write outside dest).
+pub(crate) fn safe_join(dest: &Path, relative: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let mut out = dest.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::InvalidConfig(format!(
+                    "unsafe path in manifest: {}",
+                    relative.display()
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Manifest format v2: header keys, then per file a `file` line
+/// followed by its `chunk` index lines (see chunking.rs). Format v1
+/// manifests (no format/chunk lines, fnv1a file hashes) still parse.
+pub(crate) fn manifest_text(s: &Snapshot) -> String {
     let mut out = format!(
-        "id={}\ncreated_unix={}\nprofile={}\ndevice={}\n",
+        "format=2\nid={}\ncreated_unix={}\nprofile={}\ndevice={}\n",
         s.id,
         s.created_unix,
         s.profile.as_str(),
@@ -1167,25 +1672,48 @@ fn manifest_text(s: &Snapshot) -> String {
             f.hash,
             f.relative_path.display()
         ));
+        for chunk in &f.chunks {
+            out.push_str(&chunk.to_index_line());
+            out.push('\n');
+        }
     }
     out
 }
 
-fn parse_manifest(text: &str) -> Result<Snapshot> {
-    let (mut id, mut created, mut profile, mut device, mut device_id) = (String::new(), 0u64, Profile::Personal, String::new(), None);
-    let mut files = Vec::new();
+pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
+    let (mut id, mut created, mut profile, mut device, mut device_id) =
+        (String::new(), 0u64, Profile::Personal, String::new(), None);
+    let mut files: Vec<FileEntry> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("file\t") {
             let parts: Vec<&str> = rest.splitn(3, '\t').collect();
-            if parts.len() == 3 {
-                files.push(FileEntry {
-                    size: parts[0].parse().unwrap_or(0),
-                    hash: parts[1].to_string(),
-                    relative_path: PathBuf::from(parts[2]),
-                });
+            if parts.len() != 3 {
+                return Err(Error::InvalidConfig(format!("bad manifest file line: {line}")));
             }
+            files.push(FileEntry {
+                size: parts[0].parse().map_err(|_| {
+                    Error::InvalidConfig(format!("bad manifest file size: {line}"))
+                })?,
+                hash: parts[1].to_string(),
+                relative_path: PathBuf::from(parts[2]),
+                chunks: Vec::new(),
+            });
+        } else if line.starts_with("chunk\t") {
+            let chunk = ChunkRef::from_index_line(line)?;
+            let file = files.last_mut().ok_or_else(|| {
+                Error::InvalidConfig("chunk index line before any file line".into())
+            })?;
+            file.chunks.push(chunk);
         } else if let Some((k, v)) = line.split_once('=') {
             match k {
+                "format" => {
+                    let format: u32 = v.parse().unwrap_or(0);
+                    if format > 2 {
+                        return Err(Error::InvalidConfig(format!(
+                            "unsupported manifest format {format} (supported: 1-2)"
+                        )));
+                    }
+                }
                 "id" => id = v.to_string(),
                 "created_unix" => created = v.parse().unwrap_or(0),
                 "profile" => profile = Profile::parse(v)?,
@@ -1201,7 +1729,48 @@ fn parse_manifest(text: &str) -> Result<Snapshot> {
     Ok(Snapshot { id, created_unix: created, profile, device_name: device, device_id, files })
 }
 
-/// FNV-1a 64-bit. Placeholder change-detection hash, NOT cryptographic.
+/// SHA-256 (Phase 5 content addressing).
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    compression::hex(&sha256_bytes(bytes))
+}
+
+/// Check file bytes against the manifest hash (`sha256:` current,
+/// `fnv1a:` legacy). Unknown schemes are an integrity error.
+pub fn verify_file_hash(file: &FileEntry, bytes: &[u8]) -> Result<()> {
+    if let Some(expected) = file.hash.strip_prefix("sha256:") {
+        let actual = sha256_hex(bytes);
+        if actual != expected {
+            return Err(Error::Integrity(format!(
+                "{} sha256 {actual} != manifest {expected}",
+                file.relative_path.display()
+            )));
+        }
+        Ok(())
+    } else if file.hash.starts_with("fnv1a:") {
+        if placeholder_hash(bytes) != file.hash {
+            return Err(Error::Integrity(format!(
+                "{} legacy hash mismatch",
+                file.relative_path.display()
+            )));
+        }
+        Ok(())
+    } else {
+        Err(Error::Integrity(format!(
+            "{} unknown hash scheme '{}'",
+            file.relative_path.display(),
+            file.hash
+        )))
+    }
+}
+
+/// FNV-1a 64-bit. Legacy Phase 1-3 placeholder, retained ONLY to
+/// verify old manifests. New backups use SHA-256; never use this for
+/// integrity of new data.
 pub fn placeholder_hash(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in bytes {
@@ -1218,14 +1787,21 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Walk a source tree and build a snapshot manifest (files only).
+/// Walk a source tree and build a snapshot manifest (files only),
+/// with SHA-256 file hashes and a chunk index per file.
 pub fn scan_snapshot(cfg: &Config, source_root: &Path) -> Result<Snapshot> {
     let mut files = Vec::new();
-    collect(source_root, source_root, &mut files)?;
+    collect(cfg, source_root, source_root, &mut files)?;
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     let created = now_unix();
+    // Nanosecond suffix: two backups in the same second must not
+    // overwrite each other's manifest.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     Ok(Snapshot {
-        id: format!("snap-{created}"),
+        id: format!("snap-{created}-{nanos:09}"),
         created_unix: created,
         profile: cfg.profile,
         device_name: cfg.device_name.clone(),
@@ -1234,22 +1810,25 @@ pub fn scan_snapshot(cfg: &Config, source_root: &Path) -> Result<Snapshot> {
     })
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<FileEntry>) -> Result<()> {
+fn collect(cfg: &Config, root: &Path, dir: &Path, out: &mut Vec<FileEntry>) -> Result<()> {
+    let codec = if cfg.compression_level == 0 { "none" } else { "deflate" };
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            collect(root, &path, out)?;
+            collect(cfg, root, &path, out)?;
         } else if path.is_file() {
             let bytes = fs::read(&path)?;
             out.push(FileEntry {
                 relative_path: path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
                 size: bytes.len() as u64,
-                hash: placeholder_hash(&bytes),
+                hash: format!("sha256:{}", sha256_hex(&bytes)),
+                chunks: chunk_data(&bytes, &cfg.chunker_config(), codec),
             });
         }
     }
     Ok(())
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1274,15 +1853,55 @@ mod tests {
     }
 
     #[test]
-    fn hash_is_stable_and_labelled() {
-        assert_eq!(placeholder_hash(b"abc"), placeholder_hash(b"abc"));
-        assert!(placeholder_hash(b"abc").starts_with("fnv1a:"));
-        assert_ne!(placeholder_hash(b"abc"), placeholder_hash(b"abd"));
+    fn sha256_known_vectors() {
+        // FIPS 180-4 examples.
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]
-    fn tinybucket_stub_is_honest() {
-        let store = TinyBucketStore { endpoint: "https://x".into(), bucket: "b".into() };
-        assert!(matches!(store.list_snapshots(), Err(Error::NotImplemented(_))));
+    fn legacy_placeholder_hash_retained_for_old_manifests() {
+        assert_eq!(placeholder_hash(b"abc"), placeholder_hash(b"abc"));
+        assert!(placeholder_hash(b"abc").starts_with("fnv1a:"));
+    }
+
+    #[test]
+    fn secret_keys_rejected_in_config_file() {
+        let text = "device_name = \"pc\"\nstore_dir = \"/tmp/tb\"\ns3_secret_key = \"nope\"\n";
+        let err = Config::from_toml(text).unwrap_err();
+        assert!(err.to_string().contains("TB_BACKUP_S3_SECRET_KEY"), "{err}");
+    }
+
+    #[test]
+    fn chunk_compression_config_roundtrip_and_env() {
+        let mut cfg = Config::new(Profile::Server, "srv", PathBuf::from("/tmp/tb"));
+        cfg.chunk_min_bytes = 1024;
+        cfg.chunk_avg_bytes = 4096;
+        cfg.chunk_max_bytes = 16384;
+        cfg.compression_level = 9;
+        cfg.s3_region = Some("eu-west-1".into());
+        cfg.s3_prefix = Some("backups/srv".into());
+        assert_eq!(Config::from_toml(&cfg.to_toml()).unwrap(), cfg);
+        assert!(!Config::has_errors(&cfg.validate()));
+
+        let applied = cfg
+            .apply_env_overrides_from([
+                ("TB_BACKUP_COMPRESSION_LEVEL".into(), "0".into()),
+                // Credentials must never land on Config.
+                ("TB_BACKUP_S3_ACCESS_KEY".into(), "AKID".into()),
+                ("TB_BACKUP_S3_SECRET_KEY".into(), "secret".into()),
+            ])
+            .unwrap();
+        assert_eq!(cfg.compression_level, 0);
+        assert_eq!(applied, vec!["TB_BACKUP_COMPRESSION_LEVEL"]);
+
+        cfg.compression_level = 42;
+        assert!(Config::has_errors(&cfg.validate()));
     }
 }

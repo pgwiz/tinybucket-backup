@@ -1,3 +1,5 @@
 /target
 *.recovery-key
 .env
+android/.build/
+*.apk

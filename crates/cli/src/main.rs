@@ -1,18 +1,19 @@
-//! tb-backup — TinyBucket Backup CLI (Phase 3: local store, config v2, device identity).
+//! tb-backup — TinyBucket Backup CLI.
 //!
-//! Commands: init, backup, snapshots, restore, status, doctor, device.
-//! TinyBucket S3 upload is stubbed behind the core SnapshotStore trait
-//! and arrives in Phases 11-15 (see docs/PHASE-PLAN.md).
+//! Phases 1-7 + 11-13: local dedup chunk store (CDC + SHA-256 +
+//! DEFLATE), config v2, device identity, and TinyBucket S3 remote
+//! push/pull/list/health. Encryption is NOT implemented yet
+//! (Phases 21-30) — do not use for sensitive data.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tinybucket_backup_core::{
     scan_snapshot, Config, DeviceId, DeviceRecord, DeviceRegistry, EscrowPolicy, LocalStore,
-    Profile, Severity, SnapshotStore,
+    Profile, Severity, SnapshotStore, TinyBucketStore,
 };
 
 const USAGE: &str = "\
-tb-backup — TinyBucket Backup (Phase 3, local store, device identity)
+tb-backup — TinyBucket Backup (chunked/deduped/compressed local store + TinyBucket S3 remote)
 
 USAGE:
   tb-backup init --profile <server|personal> --device <name> --store <dir> [--source <dir>]... [--config <file>]
@@ -27,11 +28,19 @@ USAGE:
   tb-backup device rename <new-name> [--config <file>]
   tb-backup device revoke <device-id|name> [--config <file>]
   tb-backup device register --name <name> --profile <server|personal> [--config <file>]
+  tb-backup verify [<snapshot-id>] [--config <file>]   (hash-check chunks+files; default all)
+  tb-backup gc [--apply] [--config <file>]             (unreferenced chunks; dry-run unless --apply)
+  tb-backup remote-health [--config <file>]            (S3 credentials/bucket probe)
+  tb-backup push [<snapshot-id>] [--config <file>]     (upload local snapshot; default latest)
+  tb-backup remote-list [--config <file>]
+  tb-backup pull <snapshot-id> [--to <dir>] [--only <relative-path>]... [--config <file>]
+                                                       (no --to: download into local store)
 
 Default config: ./tb-backup.toml
 Env overrides: TB_BACKUP_PROFILE/DEVICE_NAME/STORE_DIR/ENDPOINT/BUCKET/ESCROW/KEEP_SNAPSHOTS/SOURCES etc. (docs/CONFIG.md)
-Note: Phase 3 stores snapshots locally. TinyBucket upload: Phases 11-15.
-Encryption is not implemented yet — do not use for sensitive data yet.";
+Remote credentials (env ONLY, never config file): TB_BACKUP_S3_ACCESS_KEY, TB_BACKUP_S3_SECRET_KEY
+WARNING: encryption is not implemented yet (Phases 21-30) — anyone who can read the
+store/bucket can read backups. Do not use for sensitive data yet.";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
@@ -42,6 +51,28 @@ fn args_all(args: &[String], name: &str) -> Vec<String> {
         .map(|w| w[1].clone())
         .collect()
 }
+/// Positional arguments after the command, skipping `--flag value` pairs.
+fn positionals(args: &[String]) -> Vec<String> {
+    const FLAGS_WITH_VALUE: &[&str] = &[
+        "--config", "--source", "--to", "--only", "--profile", "--device", "--store",
+        "--endpoint", "--bucket", "--escrow", "--keep-snapshots", "--name",
+        "--s3-region", "--s3-prefix", "--compression-level",
+    ];
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if FLAGS_WITH_VALUE.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with("--") {
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 fn load_cfg(args: &[String]) -> Result<Config, Box<dyn std::error::Error>> {
     let (cfg, _applied) = Config::load_with_env(&config_path(args))?;
     let issues = cfg.validate();
@@ -78,6 +109,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(k) = arg(&args, "--keep-snapshots") {
                 cfg.keep_snapshots = k.parse().map_err(|_| "--keep-snapshots must be a number")?;
             }
+            cfg.s3_region = arg(&args, "--s3-region");
+            cfg.s3_prefix = arg(&args, "--s3-prefix");
+            if let Some(level) = arg(&args, "--compression-level") {
+                cfg.compression_level =
+                    level.parse().map_err(|_| "--compression-level must be 0-9")?;
+            }
             let path = config_path(&args);
             std::fs::create_dir_all(&cfg.store_dir)?;
             let mut registry = DeviceRegistry::load(&cfg.store_dir)?;
@@ -101,19 +138,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .or_else(|| cfg.sources.first().cloned())
                 .ok_or("no source: pass --source <dir> or set sources in config")?;
             let snap = scan_snapshot(&cfg, &source)?;
-            let store = LocalStore::new(cfg.store_dir.clone());
-            store.put_snapshot(&snap, &source)?;
+            let store = LocalStore::from_config(&cfg);
+            let stats = store.put_snapshot_with_stats(&snap, &source)?;
             println!(
                 "Snapshot {} : {} files, {} bytes (local store {})",
                 snap.id,
-                snap.files.len(),
-                snap.total_bytes(),
+                stats.files,
+                stats.plain_bytes,
                 cfg.store_dir.display()
             );
+            println!(
+                "chunks: {} unique ({} new, {} deduped), stored {} bytes new / {} referenced, ratio {:.2}x",
+                stats.chunks_unique,
+                stats.chunks_new,
+                stats.chunks_deduped,
+                stats.stored_bytes_new,
+                stats.stored_bytes_referenced,
+                stats.ratio()
+            );
+            println!("warning: backup is compressed but NOT encrypted yet (Phases 21-30)");
         }
         "snapshots" => {
             let cfg = load_cfg(&args)?;
-            let store = LocalStore::new(cfg.store_dir);
+            let store = LocalStore::from_config(&cfg);
             let snaps = store.list_snapshots()?;
             if snaps.is_empty() {
                 println!("No snapshots yet. Run: tb-backup backup --source <dir>");
@@ -133,14 +180,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let cfg = load_cfg(&args)?;
             let id = args.get(1).ok_or("usage: tb-backup restore <snapshot-id> --to <dir>")?;
             let dest = PathBuf::from(arg(&args, "--to").ok_or("--to <dir> required")?);
-            let store = LocalStore::new(cfg.store_dir);
+            let store = LocalStore::from_config(&cfg);
             let n = store.restore(id, &dest)?;
             println!("Restored {n} files from {id} to {}", dest.display());
         }
         "status" => {
             let path = config_path(&args);
             let (cfg, applied) = Config::load_with_env(&path)?;
-            let store = LocalStore::new(cfg.store_dir.clone());
+            let store = LocalStore::from_config(&cfg);
             let snaps = store.list_snapshots()?;
             println!("config:   {} (schema v{})", path.display(), cfg.version);
             if !applied.is_empty() {
@@ -149,7 +196,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("keep:     {} snapshots", cfg.keep_snapshots);
             println!("profile:  {}", cfg.profile.as_str());
             println!("device:   {} ({})", cfg.device_name, cfg.device_id.as_deref().unwrap_or("no id yet — run device ensure"));
-            println!("store:    {} (local; TinyBucket upload Phases 11-15)", cfg.store_dir.display());
+            println!("store:    {} (local dedup chunk store)", cfg.store_dir.display());
+            println!(
+                "chunking: min {} / avg {} / max {} bytes, compression level {}",
+                cfg.chunk_min_bytes, cfg.chunk_avg_bytes, cfg.chunk_max_bytes, cfg.compression_level
+            );
+            match (&cfg.endpoint, &cfg.bucket) {
+                (Some(endpoint), Some(bucket)) => println!(
+                    "remote:   {endpoint} bucket={bucket} prefix={} (credentials via TB_BACKUP_S3_* env)",
+                    cfg.s3_prefix.as_deref().unwrap_or("tinybucket-backup")
+                ),
+                _ => println!("remote:   not configured (set endpoint+bucket, then remote-health)"),
+            }
+            if let Ok(gc) = store.gc(true) {
+                println!(
+                    "chunks:   {} present, {} referenced, {} unreferenced ({} bytes reclaimable)",
+                    gc.present_chunks,
+                    gc.referenced_chunks,
+                    gc.unreferenced.len(),
+                    gc.reclaimable_bytes
+                );
+            }
             println!("sources:  {}", cfg.sources.len());
             println!("snapshots: {}", snaps.len());
             if let Some(last) = snaps.last() {
@@ -229,6 +296,133 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!("registered {id}");
                 }
                 other => return Err(format!("unknown device subcommand '{other}' (show|ensure|list|rename|revoke|register)").into()),
+            }
+        }
+        "verify" => {
+            let cfg = load_cfg(&args)?;
+            let store = LocalStore::from_config(&cfg);
+            let report = match positionals(&args).first() {
+                Some(id) => store.verify_snapshot(id)?,
+                None => store.verify_all()?,
+            };
+            println!(
+                "verify: {} snapshot(s), {} files, {} chunks checked, {} bytes",
+                report.snapshots, report.files, report.chunks_checked, report.plain_bytes
+            );
+            for error in &report.errors {
+                println!("[ERROR] {error}");
+            }
+            if !report.is_ok() {
+                return Err(format!("verify found {} error(s)", report.errors.len()).into());
+            }
+            println!("verify: OK");
+        }
+        "gc" => {
+            let cfg = load_cfg(&args)?;
+            let store = LocalStore::from_config(&cfg);
+            let apply = args.iter().any(|a| a == "--apply");
+            let report = store.gc(!apply)?;
+            println!(
+                "gc{}: {} chunks present, {} referenced, {} unreferenced ({} bytes reclaimable)",
+                if apply { "" } else { " (dry-run)" },
+                report.present_chunks,
+                report.referenced_chunks,
+                report.unreferenced.len(),
+                report.reclaimable_bytes
+            );
+            for (hash, bytes) in &report.unreferenced {
+                println!("  {} {hash} ({bytes} bytes)", if apply { "deleted" } else { "would delete" });
+            }
+            if apply {
+                println!("gc: deleted {} chunk(s)", report.deleted_chunks);
+            } else if !report.unreferenced.is_empty() {
+                println!("gc: re-run with --apply to delete");
+            }
+        }
+        "remote-health" => {
+            let cfg = load_cfg(&args)?;
+            let remote = TinyBucketStore::from_config(&cfg)?;
+            let health = remote.health_check()?;
+            println!(
+                "remote: OK endpoint={} bucket={} region={} prefix={} (probe saw {} object(s))",
+                health.endpoint, health.bucket, health.region, health.prefix, health.probe_objects
+            );
+            println!("warning: remote chunks are NOT encrypted yet (Phases 21-30); keep the bucket private");
+        }
+        "push" => {
+            let cfg = load_cfg(&args)?;
+            let local = LocalStore::from_config(&cfg);
+            let id = match positionals(&args).first() {
+                Some(id) => id.clone(),
+                None => local
+                    .list_snapshots()?
+                    .last()
+                    .map(|s| s.id.clone())
+                    .ok_or("no local snapshots to push; run backup first")?,
+            };
+            let remote = TinyBucketStore::from_config(&cfg)?;
+            let stats = remote.push_local(&local, &id)?;
+            println!(
+                "pushed {} : {} files, chunks {} uploaded / {} already remote (of {}), {} bytes transferred",
+                stats.snapshot_id,
+                stats.files,
+                stats.chunks_transferred,
+                stats.chunks_skipped,
+                stats.chunks_total,
+                stats.bytes_transferred
+            );
+            println!("warning: pushed chunks are NOT encrypted yet (Phases 21-30); keep the bucket private");
+        }
+        "remote-list" => {
+            let cfg = load_cfg(&args)?;
+            let remote = TinyBucketStore::from_config(&cfg)?;
+            let snaps = remote.list_snapshots()?;
+            if snaps.is_empty() {
+                println!("No remote snapshots yet. Run: tb-backup push");
+            }
+            for s in snaps {
+                println!(
+                    "{}  profile={} device={} files={} bytes={}",
+                    s.id,
+                    s.profile.as_str(),
+                    s.device_name,
+                    s.files.len(),
+                    s.total_bytes()
+                );
+            }
+        }
+        "pull" => {
+            let cfg = load_cfg(&args)?;
+            let id = positionals(&args)
+                .first()
+                .cloned()
+                .ok_or("usage: tb-backup pull <snapshot-id> [--to <dir>] [--only <path>]...")?;
+            let remote = TinyBucketStore::from_config(&cfg)?;
+            match arg(&args, "--to") {
+                Some(dest) => {
+                    let only: Vec<PathBuf> =
+                        args_all(&args, "--only").into_iter().map(PathBuf::from).collect();
+                    let n = remote.restore_paths(
+                        &id,
+                        &PathBuf::from(&dest),
+                        if only.is_empty() { None } else { Some(&only) },
+                    )?;
+                    println!("Restored {n} files from remote {id} to {dest} (hashes verified)");
+                }
+                None => {
+                    let local = LocalStore::from_config(&cfg);
+                    let stats = remote.pull_to_local(&local, &id)?;
+                    println!(
+                        "pulled {} into local store {} : chunks {} downloaded / {} already local (of {}), {} bytes transferred",
+                        stats.snapshot_id,
+                        cfg.store_dir.display(),
+                        stats.chunks_transferred,
+                        stats.chunks_skipped,
+                        stats.chunks_total,
+                        stats.bytes_transferred
+                    );
+                    println!("restore with: tb-backup restore {} --to <dir>", stats.snapshot_id);
+                }
             }
         }
         "doctor" => {

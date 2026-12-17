@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "TinyBucket Backup core engine"
+
+[dependencies]
+sha2 = "0.10"
+hmac = "0.12"
+flate2 = "1"
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
