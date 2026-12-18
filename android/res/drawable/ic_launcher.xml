@@ -1,20 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Blue bucket with a white up-arrow: backup to TinyBucket. -->
+<!-- TinyBucket logo A: classic red bucket (chosen 2026-12-18) -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <path
-        android:fillColor="#0B5CAB"
-        android:pathData="M0,0h108v108h-108z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M24,38 L84,38 L78,86 Q77.5,90 73,90 L35,90 Q30.5,90 30,86 Z" />
-    <path
-        android:fillColor="#0B5CAB"
-        android:pathData="M54,48 L66,62 L58,62 L58,80 L50,80 L50,62 L42,62 Z" />
-    <path
-        android:fillColor="#BBDEFB"
-        android:pathData="M20,30 L88,30 Q90,30 90,33 L90,36 Q90,38 88,38 L20,38 Q18,38 18,36 L18,33 Q18,30 20,30 Z" />
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="512" android:viewportHeight="512">
+    <path android:fillColor="#E31E24" android:pathData="M0,0h512v512h-512z"/>
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="34" android:fillColor="#00000000"
+        android:pathData="M116,190a140,140 0 1,1 280,0"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M82,190h348l-48,238H130z"/>
+    <path android:fillColor="#E31E24" android:pathData="M82,190h348l-48,238H130z" android:fillAlpha="0.12"/>
+    <path android:fillColor="#FF5C5C" android:pathData="M130,190a126,24 0 1,0 252,0a126,24 0 1,0 -252,0"/>
+    <path android:fillColor="#E31E24" android:pathData="M256,252c34,52 52,82 52,112a52,52 0 1,1 -104,0c0,-30 18,-60 52,-112z"/>
 </vector>
