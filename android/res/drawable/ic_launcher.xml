@@ -1,13 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- TinyBucket logo A: classic red bucket (chosen 2026-12-18) -->
+<!-- TinyBucket doc icons B: file types flowing in (chosen 2026-12-18) -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
-    android:viewportWidth="512" android:viewportHeight="512">
-    <path android:fillColor="#E31E24" android:pathData="M0,0h512v512h-512z"/>
-    <path android:strokeColor="#FFFFFF" android:strokeWidth="34" android:fillColor="#00000000"
-        android:pathData="M116,190a140,140 0 1,1 280,0"/>
-    <path android:fillColor="#FFFFFF" android:pathData="M82,190h348l-48,238H130z"/>
-    <path android:fillColor="#E31E24" android:pathData="M82,190h348l-48,238H130z" android:fillAlpha="0.12"/>
-    <path android:fillColor="#FF5C5C" android:pathData="M130,190a126,24 0 1,0 252,0a126,24 0 1,0 -252,0"/>
-    <path android:fillColor="#E31E24" android:pathData="M256,252c34,52 52,82 52,112a52,52 0 1,1 -104,0c0,-30 18,-60 52,-112z"/>
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <path android:fillColor="#FFFFFF" android:pathData="M0,0h1024v1024h-1024z"/>
+    <path android:strokeColor="#E31E24" android:strokeWidth="36" android:fillColor="#00000000"
+        android:pathData="M150,300a362,228 0 1,1 724,0"/>
+    <path android:fillColor="#E31E24" android:pathData="M132,300h760l-80,428a96,96 0 0 1 -96,96H308a96,96 0 0 1 -96,-96z"/>
+    <path android:fillColor="#A50E16" android:pathData="M640,300h252l-80,428a96,96 0 0 1 -96,96h-44z"/>
+    <path android:fillColor="#FF5C5C" android:pathData="M112,300a400,48 0 1,0 800,0a400,48 0 1,0 -800,0"/>
+    <path android:fillColor="#FFFFFF" android:pathData="M512,470c44,76 75,124 75,175a75,75 0 1,1 -150,0c0,-51 31,-99 75,-175z"/>
+    <group android:pivotX="268" android:pivotY="198" android:rotation="-13">
+        <path android:fillColor="#E9F3FF" android:strokeColor="#1D6FEB" android:strokeWidth="7" android:pathData="M208,112h104l44,44v140H208z"/>
+        <path android:strokeColor="#0B2A5B" android:strokeWidth="8" android:pathData="M232,190h96M232,224h96M232,258h64"/>
+    </group>
+    <path android:fillColor="#FFFFFF" android:strokeColor="#0B2A5B" android:strokeWidth="7" android:pathData="M426,60h128l44,44v180H426z"/>
+    <path android:strokeColor="#00AEEF" android:strokeWidth="6" android:pathData="M452,150h120M452,196h120M452,242h120M492,128v136M532,128v136"/>
+    <group android:pivotX="756" android:pivotY="198" android:rotation="13">
+        <path android:fillColor="#E9F3FF" android:strokeColor="#1D6FEB" android:strokeWidth="7" android:pathData="M696,112h104l44,44v140H696z"/>
+        <path android:fillColor="#0B2A5B" android:pathData="M758,196v38l34,-19z"/>
+    </group>
 </vector>

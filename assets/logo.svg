@@ -1,1 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><path d="M116 190a140 140 0 0 1 280 0" fill="none" stroke="#E31E24" stroke-width="34"/><path d="M82 190h348l-48 238H130z" fill="#E31E24"/><path d="M316 190h114l-48 238h-54z" fill="#A50E16"/><ellipse cx="256" cy="190" rx="174" ry="38" fill="#fff" stroke="#E31E24" stroke-width="16"/><ellipse cx="256" cy="190" rx="126" ry="24" fill="#FF5C5C"/><path d="M256 252c34 52 52 82 52 112a52 52 0 1 1-104 0c0-30 18-60 52-112z" fill="#fff"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<!-- TinyBucket doc icons B: file types flowing in (chosen 2026-12-18) -->
+<path d="M150 300a362 228 0 0 1 724 0" fill="none" stroke="#A50E16" stroke-width="46"/>
+<path d="M150 300a362 228 0 0 1 724 0" fill="none" stroke="#E31E24" stroke-width="32"/>
+<path d="M132 300h760l-80 428a96 96 0 0 1-96 96H308a96 96 0 0 1-96-96z" fill="#E31E24"/>
+<path d="M640 300h252l-80 428a96 96 0 0 1-96 96h-44z" fill="#A50E16"/>
+<ellipse cx="512" cy="300" rx="400" ry="48" fill="#fff" stroke="#E31E24" stroke-width="18"/>
+<ellipse cx="512" cy="300" rx="316" ry="28" fill="#FF5C5C"/>
+<path d="M512 470c44 76 75 124 75 175a75 75 0 1 1-150 0c0-51 31-99 75-175z" fill="#fff"/>
+<g transform="rotate(-13 268 198)"><path d="M208 112h104l44 44v140H208z" fill="#E9F3FF" stroke="#1D6FEB" stroke-width="7"/><path d="M312 112v44h44" fill="#fff" stroke="#1D6FEB" stroke-width="6"/><path d="M232 190h96M232 224h96M232 258h64" stroke="#0B2A5B" stroke-width="8" stroke-linecap="round"/></g>
+<g><path d="M426 60h128l44 44v180H426z" fill="#fff" stroke="#0B2A5B" stroke-width="7"/><path d="M554 60v44h44" fill="#E9F3FF" stroke="#0B2A5B" stroke-width="6"/><path d="M452 150h120M452 196h120M452 242h120M492 128v136M532 128v136" stroke="#00AEEF" stroke-width="6"/></g>
+<g transform="rotate(13 756 198)"><path d="M696 112h104l44 44v140H696z" fill="#E9F3FF" stroke="#1D6FEB" stroke-width="7"/><path d="M800 112v44h44" fill="#fff" stroke="#1D6FEB" stroke-width="6"/><rect x="724" y="176" width="92" height="78" rx="12" fill="none" stroke="#1D6FEB" stroke-width="7"/><path d="M758 196v38l34-19z" fill="#0B2A5B"/></g>
+</svg>
