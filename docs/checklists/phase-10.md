@@ -2,24 +2,28 @@
 
 **Milestone:** Foundation (1-10)
 **Phase:** Restore v2: selective restore, point-in-time listing, overwrite safety prompts
-**Status:** ⬜ Not started
+**Status:** ✅ Done (local, pending push/CI) (2026-12-18 overnight)
 
 ## Tasks
-- [ ] Implement: Restore v2: selective restore, point-in-time listing, overwrite safety prompts
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: Restore v2: selective restore, point-in-time listing, overwrite safety prompts
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (or platform build verified for shells)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-18)
+
+Selective restore (path/prefix/glob, unknown selector errors), overwrite safety (Fail default + terminal prompt, `--overwrite`/`--skip-existing`, identical skipped, abort writes nothing), `--dry-run`, point-in-time `--at`/`latest`, mtime preservation; same options on remote `pull --to`. Tests: `phases_8_10` restore/PIT + `phases_14_17` remote restore. Docs: docs/SNAPSHOTS.md.

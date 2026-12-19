@@ -1,4 +1,4 @@
-# Local chunk store (Phases 4-7, encryption 21-30)
+# Local chunk store (Phases 4-10, encryption 21-30)
 
 > **Encryption is opt-in** (`init --encrypt` / `keys init`, see
 > [ENCRYPTION.md](ENCRYPTION.md)). Without it, anyone who can read
@@ -13,6 +13,8 @@
   keys.toml                     wrapped key slots (encrypted stores)
   keys-audit.log                key-operation audit events
   snapshots/<snapshot-id>/manifest.txt   (format 3 envelope when encrypted)
+  scan-cache/<hash>.txt                 incremental scan cache (Phase 8,
+                                        local only, never uploaded)
   chunks/<address-hex>          content-addressed chunk blobs, shared
                                 (deduplicated) across all snapshots;
                                 address = SHA-256 (plaintext) or
@@ -97,3 +99,10 @@ compression_level = 6        # 0-9
 
 Env overrides: `TB_BACKUP_CHUNK_MIN_BYTES`, `TB_BACKUP_CHUNK_AVG_BYTES`,
 `TB_BACKUP_CHUNK_MAX_BYTES`, `TB_BACKUP_COMPRESSION_LEVEL`.
+
+## Incremental backups, excludes, restore, retention (Phases 8-10, 17)
+
+Parent-linked manifests, the scan cache and its trust model,
+selective/safe restore and retention pruning are documented in
+[SNAPSHOTS.md](SNAPSHOTS.md); exclude/include rules and `.tbignore`
+in [EXCLUDES.md](EXCLUDES.md).

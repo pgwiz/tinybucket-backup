@@ -2,24 +2,28 @@
 
 **Milestone:** TinyBucket remote store (11-20)
 **Phase:** Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
-**Status:** ⬜ Not started
+**Status:** ✅ Done (local, pending push/CI) (2026-12-18 overnight)
 
 ## Tasks
-- [ ] Implement: Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (or platform build verified for shells)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-18)
+
+GFS retention planner (`retention.rs`, per-device, newest always kept, ISO weeks), config `keep_daily/weekly/monthly` + defaults 7/4/12, `tb-backup prune` dry-run default with `--apply`/`--remote`/`--gc-chunks`, remote GC safeguards (partial-view abort, empty-prefix refusal). Tests: planner unit tests (5) + local/remote prune+GC integration. Docs: docs/SNAPSHOTS.md.

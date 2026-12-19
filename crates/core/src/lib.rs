@@ -1,12 +1,16 @@
 //! TinyBucket Backup core engine.
 //!
-//! Phases 1-7 + 11-13 + 21-30: local snapshot store, config v2,
-//! device identity/registry, content-defined chunking, SHA-256
-//! content addressing, deduplicating chunk store with refcount/GC,
-//! DEFLATE chunk compression, a minimal TinyBucket S3 remote store
-//! (SigV4, push/pull/list/restore), and client-side encryption
-//! (Argon2id passphrase KDF, XChaCha20-Poly1305 chunk + manifest
-//! encryption, recovery key, optional escrow, key rotation).
+//! Phases 1-17 + 21-30: local snapshot store, config v2, device
+//! identity/registry, content-defined chunking, SHA-256 content
+//! addressing, deduplicating chunk store with refcount/GC, DEFLATE
+//! chunk compression, parent-linked snapshot manifests with an
+//! incremental scan cache, exclude/include rules (`.tbignore`),
+//! selective/safe restore, a TinyBucket S3 remote store (SigV4,
+//! push/pull/list/restore, multipart upload, bandwidth/concurrency
+//! controls, remote dedup check, retention pruning), and
+//! client-side encryption (Argon2id passphrase KDF,
+//! XChaCha20-Poly1305 chunk + manifest encryption, recovery key,
+//! optional escrow, key rotation).
 //!
 //! Encryption is opt-in per config (`encryption = true`, set by
 //! `init --encrypt` / `keys init`). Stores without it remain readable
@@ -23,6 +27,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub mod chunking;
 pub mod compression;
 pub mod crypto;
+pub mod ignore;
+pub mod ops;
+pub mod retention;
 pub mod s3;
 
 pub use chunking::{chunk_data, chunk_ranges, ChunkRef, ChunkerConfig};
@@ -32,8 +39,22 @@ pub use crypto::{
     is_encrypted_manifest, read_audit, EncryptedManifestHeader, EscrowPackage, KdfParams,
     KeyringFile, RecoveryKey, SlotKind, Vault,
 };
+pub use ignore::{glob_match, preset_patterns, IgnoreRule, RuleSet};
+pub use ops::{
+    append_backup_log, backup_command_args, backup_command_args_full, detect_known_folders, join_command, json_escape,
+    json_string, known_folders_from_env, launchd_plist, parse_db_dump, parse_xdg_user_dirs,
+    run_db_dumps, run_hook, run_hooks, select_known_folders, shell_quote, systemd_units,
+    windows_schtasks_command, windows_task_xml, DbDump, DumpOutcome, HookContext, HookOutcome,
+    HookRun, KnownFolder, ScheduleSpec, DEFAULT_KNOWN_FOLDERS, KNOWN_FOLDER_KEYS,
+};
+pub use retention::{
+    civil_from_unix, days_from_civil, plan_retention, RetentionDecision, RetentionPlan,
+    RetentionPolicy,
+};
 pub use s3::{
-    HealthReport, S3Client, S3Config, S3Credentials, S3Object, TinyBucketStore, TransferStats,
+    HealthReport, MultipartStats, ProgressFn, PushPlan, RateLimiter, RemotePruneReport, S3Client,
+    S3Config, S3Credentials, S3Object, TinyBucketStore, TransferOptions, TransferProgress,
+    TransferStats,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -116,6 +137,10 @@ impl Profile {
                 chunk_avg_bytes: 256 * 1024,
                 chunk_max_bytes: 1024 * 1024,
                 compression_level: 6,
+                transfer_concurrency: 4,
+                keep_daily: 7,
+                keep_weekly: 4,
+                keep_monthly: 12,
             },
             Profile::Personal => ProfileDefaults {
                 keep_snapshots: 90,
@@ -126,6 +151,10 @@ impl Profile {
                 chunk_avg_bytes: 256 * 1024,
                 chunk_max_bytes: 1024 * 1024,
                 compression_level: 3,
+                transfer_concurrency: 2,
+                keep_daily: 7,
+                keep_weekly: 4,
+                keep_monthly: 12,
             },
         }
     }
@@ -144,6 +173,13 @@ pub struct ProfileDefaults {
     pub chunk_max_bytes: usize,
     /// DEFLATE level 0-9 (0 = store uncompressed).
     pub compression_level: u32,
+    /// Parallel chunk transfers for push/pull (Phase 15).
+    pub transfer_concurrency: u32,
+    /// Retention GFS keep counts (Phase 17); keep_last is
+    /// `keep_snapshots`.
+    pub keep_daily: u32,
+    pub keep_weekly: u32,
+    pub keep_monthly: u32,
 }
 
 impl EscrowPolicy {
@@ -222,8 +258,39 @@ pub struct Config {
     pub keep_snapshots: u32,
     pub verify_on_backup: bool,
     pub follow_symlinks: bool,
-    /// None = unlimited.
+    /// None = unlimited. Kilobits per second (Phase 15).
     pub bandwidth_limit_kbps: Option<u64>,
+    /// Parallel chunk transfers for push/pull, 1-32 (Phase 15).
+    pub transfer_concurrency: u32,
+    /// Exclude glob patterns (Phase 9, docs/EXCLUDES.md).
+    pub exclude: Vec<String>,
+    /// Include (negation) glob patterns, applied after `exclude`.
+    pub include: Vec<String>,
+    /// Apply the per-profile preset excludes (opt-in, Phase 9).
+    pub exclude_presets: bool,
+    /// Retention keep counts (Phase 17); 0 disables that rule.
+    /// `keep_snapshots` is keep-last.
+    pub keep_daily: u32,
+    pub keep_weekly: u32,
+    pub keep_monthly: u32,
+    /// Pre-backup shell hooks (Phase 18, server profile). Run in
+    /// order before scanning; a failure aborts the backup.
+    pub pre_backup_hooks: Vec<String>,
+    /// Post-backup shell hooks (Phase 18). Run after the snapshot
+    /// is stored (or after a failure, with TB_BACKUP_STATUS=failure).
+    pub post_backup_hooks: Vec<String>,
+    /// Database dumps as `name=command` (Phase 18); stdout is
+    /// captured into the snapshot under `db-dumps/`.
+    pub db_dumps: Vec<String>,
+    /// Per-hook/dump timeout in seconds (Phase 18).
+    pub hook_timeout_secs: u64,
+    /// Include known-folder presets as sources (Phase 19).
+    pub known_folders: bool,
+    /// Which known folders (empty = documents/desktop/pictures).
+    pub known_folder_presets: Vec<String>,
+    /// Schedule spec for `tb-backup schedule` (Phase 20),
+    /// e.g. `daily:02:30`.
+    pub schedule: Option<String>,
     /// Client-side encryption for new snapshots (Phases 21-30).
     /// Passphrases are never stored in config (env/file only).
     pub encryption: bool,
@@ -278,6 +345,20 @@ impl Config {
             verify_on_backup: d.verify_on_backup,
             follow_symlinks: d.follow_symlinks,
             bandwidth_limit_kbps: d.bandwidth_limit_kbps,
+            transfer_concurrency: d.transfer_concurrency,
+            exclude: Vec::new(),
+            include: Vec::new(),
+            exclude_presets: false,
+            keep_daily: d.keep_daily,
+            keep_weekly: d.keep_weekly,
+            keep_monthly: d.keep_monthly,
+            pre_backup_hooks: Vec::new(),
+            post_backup_hooks: Vec::new(),
+            db_dumps: Vec::new(),
+            hook_timeout_secs: 600,
+            known_folders: false,
+            known_folder_presets: Vec::new(),
+            schedule: None,
             encryption: false,
             keys: KeyModel::default(),
             unknown_keys: Vec::new(),
@@ -321,6 +402,43 @@ impl Config {
         if let Some(kbps) = self.bandwidth_limit_kbps {
             s.push_str(&format!("bandwidth_limit_kbps = {kbps}\n"));
         }
+        s.push_str(&format!("transfer_concurrency = {}\n", self.transfer_concurrency));
+        s.push_str(&format!("keep_daily = {}\n", self.keep_daily));
+        s.push_str(&format!("keep_weekly = {}\n", self.keep_weekly));
+        s.push_str(&format!("keep_monthly = {}\n", self.keep_monthly));
+        s.push_str(&format!("exclude_presets = {}\n", self.exclude_presets));
+        for (key, patterns) in [("exclude", &self.exclude), ("include", &self.include)] {
+            if patterns.is_empty() {
+                s.push_str(&format!("{key} = []\n"));
+            } else {
+                s.push_str(&format!("{key} = [\n"));
+                for pattern in patterns {
+                    s.push_str(&format!("  \"{}\",\n", escape(pattern)));
+                }
+                s.push_str("]\n");
+            }
+        }
+        for (key, values) in [
+            ("pre_backup_hooks", &self.pre_backup_hooks),
+            ("post_backup_hooks", &self.post_backup_hooks),
+            ("db_dumps", &self.db_dumps),
+            ("known_folder_presets", &self.known_folder_presets),
+        ] {
+            if values.is_empty() {
+                s.push_str(&format!("{key} = []\n"));
+            } else {
+                s.push_str(&format!("{key} = [\n"));
+                for value in values {
+                    s.push_str(&format!("  \"{}\",\n", escape(value)));
+                }
+                s.push_str("]\n");
+            }
+        }
+        s.push_str(&format!("hook_timeout_secs = {}\n", self.hook_timeout_secs));
+        s.push_str(&format!("known_folders = {}\n", self.known_folders));
+        if let Some(schedule) = &self.schedule {
+            s.push_str(&format!("schedule = \"{}\"\n", escape(schedule)));
+        }
         s.push_str(&format!("encryption = {}\n", self.encryption));
         s.push_str(&format!("escrow = \"{}\"\n", self.keys.escrow.as_str()));
         if let Some(r) = &self.keys.recovery_key_file {
@@ -342,7 +460,11 @@ impl Config {
             "version", "profile", "device_name", "device_id", "store_dir", "endpoint", "bucket",
             "s3_region", "s3_prefix", "chunk_min_bytes", "chunk_avg_bytes", "chunk_max_bytes",
             "compression_level", "keep_snapshots", "verify_on_backup", "follow_symlinks",
-            "bandwidth_limit_kbps", "encryption", "escrow", "recovery_key_file", "sources",
+            "bandwidth_limit_kbps", "transfer_concurrency", "exclude", "include",
+            "exclude_presets", "keep_daily", "keep_weekly", "keep_monthly",
+            "encryption", "escrow", "recovery_key_file", "sources",
+            "pre_backup_hooks", "post_backup_hooks", "db_dumps", "hook_timeout_secs",
+            "known_folders", "known_folder_presets", "schedule",
         ];
         // Credentials are env-only (TB_BACKUP_S3_ACCESS_KEY /
         // TB_BACKUP_S3_SECRET_KEY); refuse them in the config file so
@@ -355,17 +477,32 @@ impl Config {
         let mut kv: BTreeMap<String, String> = BTreeMap::new();
         let mut unknown_keys = Vec::new();
         let mut sources = Vec::new();
-        let mut in_sources = false;
+        let mut exclude = Vec::new();
+        let mut include = Vec::new();
+        let mut pre_backup_hooks = Vec::new();
+        let mut post_backup_hooks = Vec::new();
+        let mut db_dumps = Vec::new();
+        let mut known_folder_presets = Vec::new();
+        // Which string array we are inside, if any.
+        let mut in_array: Option<&str> = None;
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if in_sources {
+            if let Some(which) = in_array {
                 if line.starts_with(']') {
-                    in_sources = false;
+                    in_array = None;
                 } else {
-                    sources.extend(all_quoted(line).into_iter().map(PathBuf::from));
+                    match which {
+                        "sources" => sources.extend(all_quoted(line).into_iter().map(PathBuf::from)),
+                        "exclude" => exclude.extend(all_quoted(line)),
+                        "include" => include.extend(all_quoted(line)),
+                        "pre_backup_hooks" => pre_backup_hooks.extend(all_quoted(line)),
+                        "post_backup_hooks" => post_backup_hooks.extend(all_quoted(line)),
+                        "db_dumps" => db_dumps.extend(all_quoted(line)),
+                        _ => known_folder_presets.extend(all_quoted(line)),
+                    }
                 }
                 continue;
             }
@@ -385,12 +522,30 @@ impl Config {
                 unknown_keys.push(k.to_string());
                 continue;
             }
-            if k == "sources" {
+            if matches!(
+                k,
+                "sources" | "exclude" | "include" | "pre_backup_hooks" | "post_backup_hooks"
+                    | "db_dumps" | "known_folder_presets"
+            ) {
                 if v.starts_with('[') && !v.ends_with(']') {
-                    in_sources = true;
-                    sources.extend(all_quoted(v).into_iter().map(PathBuf::from));
-                } else {
-                    sources.extend(all_quoted(v).into_iter().map(PathBuf::from));
+                    in_array = Some(match k {
+                        "sources" => "sources",
+                        "exclude" => "exclude",
+                        "include" => "include",
+                        "pre_backup_hooks" => "pre_backup_hooks",
+                        "post_backup_hooks" => "post_backup_hooks",
+                        "db_dumps" => "db_dumps",
+                        _ => "known_folder_presets",
+                    });
+                }
+                match k {
+                    "sources" => sources.extend(all_quoted(v).into_iter().map(PathBuf::from)),
+                    "exclude" => exclude.extend(all_quoted(v)),
+                    "include" => include.extend(all_quoted(v)),
+                    "pre_backup_hooks" => pre_backup_hooks.extend(all_quoted(v)),
+                    "post_backup_hooks" => post_backup_hooks.extend(all_quoted(v)),
+                    "db_dumps" => db_dumps.extend(all_quoted(v)),
+                    _ => known_folder_presets.extend(all_quoted(v)),
                 }
                 continue;
             }
@@ -398,8 +553,8 @@ impl Config {
                 return Err(Error::InvalidConfig(format!("duplicate key '{k}'")));
             }
         }
-        if in_sources {
-            return Err(Error::InvalidConfig("sources array not closed with ]".into()));
+        if let Some(which) = in_array {
+            return Err(Error::InvalidConfig(format!("{which} array not closed with ]")));
         }
         let get_str = |k: &str| kv.get(k).and_then(|v| quoted(v));
         let version: u32 = match kv.get("version") {
@@ -425,6 +580,13 @@ impl Config {
         cfg.version = version;
         cfg.device_id = get_str("device_id").filter(|v| !v.is_empty());
         cfg.sources = sources;
+        cfg.exclude = exclude;
+        cfg.include = include;
+        cfg.pre_backup_hooks = pre_backup_hooks;
+        cfg.post_backup_hooks = post_backup_hooks;
+        cfg.db_dumps = db_dumps;
+        cfg.known_folder_presets = known_folder_presets;
+        cfg.schedule = get_str("schedule").filter(|v| !v.is_empty());
         cfg.endpoint = get_str("endpoint").filter(|s| !s.is_empty());
         cfg.bucket = get_str("bucket").filter(|s| !s.is_empty());
         cfg.s3_region = get_str("s3_region").filter(|s| !s.is_empty());
@@ -464,6 +626,29 @@ impl Config {
         if let Some(v) = kv.get("encryption") {
             cfg.encryption = parse_bool("encryption", v)?;
         }
+        if let Some(v) = kv.get("exclude_presets") {
+            cfg.exclude_presets = parse_bool("exclude_presets", v)?;
+        }
+        for (key, slot) in [
+            ("transfer_concurrency", &mut cfg.transfer_concurrency),
+            ("keep_daily", &mut cfg.keep_daily),
+            ("keep_weekly", &mut cfg.keep_weekly),
+            ("keep_monthly", &mut cfg.keep_monthly),
+        ] {
+            if let Some(v) = kv.get(key) {
+                *slot = v.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("{key} must be a number, got '{v}'"))
+                })?;
+            }
+        }
+        if let Some(v) = kv.get("hook_timeout_secs") {
+            cfg.hook_timeout_secs = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!("hook_timeout_secs must be a number, got '{v}'"))
+            })?;
+        }
+        if let Some(v) = kv.get("known_folders") {
+            cfg.known_folders = parse_bool("known_folders", v)?;
+        }
         if let Some(v) = get_str("escrow") {
             cfg.keys.escrow = EscrowPolicy::parse(&v)?;
         }
@@ -476,7 +661,10 @@ impl Config {
     /// variables that were applied, in a stable order. Supported:
     /// PROFILE, DEVICE_NAME, DEVICE_ID, STORE_DIR, ENDPOINT, BUCKET, ESCROW, ENCRYPTION,
     /// KEEP_SNAPSHOTS, VERIFY_ON_BACKUP, FOLLOW_SYMLINKS,
-    /// BANDWIDTH_LIMIT_KBPS, SOURCES (OS path-list separated),
+    /// BANDWIDTH_LIMIT_KBPS, TRANSFER_CONCURRENCY, EXCLUDE / INCLUDE
+    /// (OS path-list separated patterns), EXCLUDE_PRESETS,
+    /// KEEP_DAILY / KEEP_WEEKLY / KEEP_MONTHLY,
+    /// SOURCES (OS path-list separated),
     /// CHUNK_MIN_BYTES, CHUNK_AVG_BYTES, CHUNK_MAX_BYTES,
     /// COMPRESSION_LEVEL, S3_REGION, S3_PREFIX.
     /// S3 credentials (TB_BACKUP_S3_ACCESS_KEY/SECRET_KEY) are read by
@@ -538,6 +726,37 @@ impl Config {
                 ))
             })?);
         }
+        if let Some(v) = take("TB_BACKUP_TRANSFER_CONCURRENCY") {
+            self.transfer_concurrency = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!(
+                    "TB_BACKUP_TRANSFER_CONCURRENCY must be a number, got '{v}'"
+                ))
+            })?;
+        }
+        if let Some(v) = take("TB_BACKUP_EXCLUDE") {
+            self.exclude = std::env::split_paths(&v)
+                .map(|p| p.display().to_string())
+                .collect();
+        }
+        if let Some(v) = take("TB_BACKUP_INCLUDE") {
+            self.include = std::env::split_paths(&v)
+                .map(|p| p.display().to_string())
+                .collect();
+        }
+        if let Some(v) = take("TB_BACKUP_EXCLUDE_PRESETS") {
+            self.exclude_presets = parse_bool("TB_BACKUP_EXCLUDE_PRESETS", &v)?;
+        }
+        for (name, slot) in [
+            ("TB_BACKUP_KEEP_DAILY", &mut self.keep_daily),
+            ("TB_BACKUP_KEEP_WEEKLY", &mut self.keep_weekly),
+            ("TB_BACKUP_KEEP_MONTHLY", &mut self.keep_monthly),
+        ] {
+            if let Some(v) = take(name) {
+                *slot = v.parse().map_err(|_| {
+                    Error::InvalidConfig(format!("{name} must be a number, got '{v}'"))
+                })?;
+            }
+        }
         if let Some(v) = take("TB_BACKUP_SOURCES") {
             self.sources = std::env::split_paths(&v).collect();
         }
@@ -565,7 +784,31 @@ impl Config {
         if let Some(v) = take("TB_BACKUP_S3_PREFIX") {
             self.s3_prefix = Some(v);
         }
+        if let Some(v) = take("TB_BACKUP_HOOK_TIMEOUT_SECS") {
+            self.hook_timeout_secs = v.parse().map_err(|_| {
+                Error::InvalidConfig(format!(
+                    "TB_BACKUP_HOOK_TIMEOUT_SECS must be a number, got '{v}'"
+                ))
+            })?;
+        }
+        if let Some(v) = take("TB_BACKUP_KNOWN_FOLDERS") {
+            self.known_folders = parse_bool("TB_BACKUP_KNOWN_FOLDERS", &v)?;
+        }
+        if let Some(v) = take("TB_BACKUP_SCHEDULE") {
+            self.schedule = Some(v);
+        }
         Ok(applied)
+    }
+
+    /// Retention policy from config (Phase 17): `keep_snapshots`
+    /// is keep-last.
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            keep_last: self.keep_snapshots,
+            keep_daily: self.keep_daily,
+            keep_weekly: self.keep_weekly,
+            keep_monthly: self.keep_monthly,
+        }
     }
 
     pub fn chunker_config(&self) -> ChunkerConfig {
@@ -620,6 +863,29 @@ impl Config {
                 "keep_snapshots",
                 "must be between 1 and 10000",
             ));
+        }
+        if self.transfer_concurrency == 0 || self.transfer_concurrency > 32 {
+            issues.push(ConfigIssue::error(
+                "transfer_concurrency",
+                "must be between 1 and 32",
+            ));
+        }
+        for (field, value) in [
+            ("keep_daily", self.keep_daily),
+            ("keep_weekly", self.keep_weekly),
+            ("keep_monthly", self.keep_monthly),
+        ] {
+            if value > 10_000 {
+                issues.push(ConfigIssue::error(field, "must be at most 10000"));
+            }
+        }
+        for pattern in self.exclude.iter().chain(self.include.iter()) {
+            if pattern.trim().is_empty() {
+                issues.push(ConfigIssue::warning(
+                    "exclude/include",
+                    "empty pattern ignored",
+                ));
+            }
         }
         if self.bandwidth_limit_kbps == Some(0) {
             issues.push(ConfigIssue::error(
@@ -699,10 +965,61 @@ impl Config {
                 ));
             }
         }
-        if self.sources.is_empty() {
+        if self.sources.is_empty() && !self.known_folders && self.db_dumps.is_empty() {
             issues.push(ConfigIssue::warning(
                 "sources",
-                "no sources configured; backup needs --source",
+                "no sources configured; backup needs --source (or known_folders / db_dumps)",
+            ));
+        }
+        if self.hook_timeout_secs == 0 || self.hook_timeout_secs > 86_400 {
+            issues.push(ConfigIssue::error(
+                "hook_timeout_secs",
+                "must be between 1 and 86400",
+            ));
+        }
+        for (field, hooks) in [
+            ("pre_backup_hooks", &self.pre_backup_hooks),
+            ("post_backup_hooks", &self.post_backup_hooks),
+        ] {
+            if hooks.iter().any(|h| h.trim().is_empty()) {
+                issues.push(ConfigIssue::error(field, "hook commands must not be empty"));
+            }
+        }
+        let mut dump_names: Vec<String> = Vec::new();
+        for spec in &self.db_dumps {
+            match ops::parse_db_dump(spec) {
+                Ok(dump) => {
+                    if dump_names.contains(&dump.file_name()) {
+                        issues.push(ConfigIssue::error(
+                            "db_dumps",
+                            format!("duplicate db dump file '{}'", dump.file_name()),
+                        ));
+                    }
+                    dump_names.push(dump.file_name());
+                }
+                Err(e) => issues.push(ConfigIssue::error("db_dumps", e.to_string())),
+            }
+        }
+        for preset in &self.known_folder_presets {
+            if !ops::KNOWN_FOLDER_KEYS.contains(&preset.to_ascii_lowercase().as_str()) {
+                issues.push(ConfigIssue::error(
+                    "known_folder_presets",
+                    format!(
+                        "unknown preset '{preset}' (expected one of {})",
+                        ops::KNOWN_FOLDER_KEYS.join(", ")
+                    ),
+                ));
+            }
+        }
+        if let Some(schedule) = &self.schedule {
+            if let Err(e) = ops::ScheduleSpec::parse(schedule) {
+                issues.push(ConfigIssue::error("schedule", e.to_string()));
+            }
+        }
+        if self.known_folders && self.profile == Profile::Server {
+            issues.push(ConfigIssue::warning(
+                "known_folders",
+                "known folders are a personal-profile preset; on a server they resolve under the service account's home",
             ));
         }
         for key in &self.unknown_keys {
@@ -1219,6 +1536,11 @@ pub struct FileEntry {
     pub hash: String,
     /// Chunk index (Phase 4). Empty on legacy manifests and empty files.
     pub chunks: Vec<ChunkRef>,
+    /// Source mtime at scan time (Phase 8); 0 = unknown (legacy
+    /// manifests). Restored onto the file, and used by the scan
+    /// cache quick-check (size + mtime unchanged = unchanged).
+    pub mtime_unix: u64,
+    pub mtime_nanos: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,6 +1552,11 @@ pub struct Snapshot {
     /// Stable device identity (Phase 3). None on pre-Phase-3 configs;
     /// generated by init / `device ensure` and stored in config.
     pub device_id: Option<String>,
+    /// Previous snapshot for this device (Phase 8 parent link).
+    /// None for a device's first snapshot and on legacy manifests.
+    /// Informational chain: pruning a parent leaves a dangling
+    /// link, which listing tolerates.
+    pub parent_id: Option<String>,
     /// True when chunks + manifest are encrypted (Phases 22/28).
     pub encrypted: bool,
     /// Chunk-encryption key generation (rotation, Phase 26).
@@ -1253,6 +1580,118 @@ impl Snapshot {
         }
         seen
     }
+}
+
+impl Snapshot {
+    /// Chronological ordering key: creation second, then the
+    /// nanosecond suffix embedded in `snap-<sec>-<nanos>` ids
+    /// (0 for legacy ids), then the id itself. Two snapshots in
+    /// the same second still order correctly.
+    pub fn order_key(&self) -> (u64, u64, &str) {
+        let nanos = self
+            .id
+            .rsplit('-')
+            .next()
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+            .filter(|_| self.id.starts_with("snap-"))
+            .unwrap_or(0);
+        (self.created_unix, nanos, self.id.as_str())
+    }
+
+    /// Files added/removed/changed between two snapshots (by path;
+    /// changed = size or hash differs). Used by `tb-backup diff`
+    /// and to show what an incremental snapshot actually captured.
+    pub fn diff(&self, other: &Snapshot) -> SnapshotDiff {
+        let mine: BTreeMap<&Path, &FileEntry> =
+            self.files.iter().map(|f| (f.relative_path.as_path(), f)).collect();
+        let theirs: BTreeMap<&Path, &FileEntry> =
+            other.files.iter().map(|f| (f.relative_path.as_path(), f)).collect();
+        let mut diff = SnapshotDiff::default();
+        for (path, file) in &theirs {
+            match mine.get(path) {
+                None => diff.added.push((*path).to_path_buf()),
+                Some(old) if old.size != file.size || old.hash != file.hash => {
+                    diff.changed.push((*path).to_path_buf())
+                }
+                Some(_) => diff.unchanged += 1,
+            }
+        }
+        for path in mine.keys() {
+            if !theirs.contains_key(path) {
+                diff.removed.push((*path).to_path_buf());
+            }
+        }
+        diff
+    }
+}
+
+/// Result of `Snapshot::diff` (older -> newer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotDiff {
+    pub added: Vec<PathBuf>,
+    pub removed: Vec<PathBuf>,
+    pub changed: Vec<PathBuf>,
+    pub unchanged: usize,
+}
+
+/// Latest snapshot at or before `unix` (point-in-time selection,
+/// Phase 10), optionally restricted to one device id.
+pub fn snapshot_at<'a>(
+    snapshots: &'a [Snapshot],
+    unix: u64,
+    device_id: Option<&str>,
+) -> Option<&'a Snapshot> {
+    snapshots
+        .iter()
+        .filter(|s| s.created_unix <= unix)
+        .filter(|s| device_id.is_none() || s.device_id.as_deref() == device_id)
+        .max_by(|a, b| a.order_key().cmp(&b.order_key()))
+}
+
+/// Parse a point-in-time spec: unix seconds, `YYYY-MM-DD` (end of
+/// that UTC day, so `--at 2026-12-18` means "as of that day"), or
+/// `YYYY-MM-DDTHH:MM:SSZ` / `YYYY-MM-DD HH:MM:SS` (UTC).
+pub fn parse_time_spec(spec: &str) -> Result<u64> {
+    let spec = spec.trim();
+    if let Ok(unix) = spec.parse::<u64>() {
+        return Ok(unix);
+    }
+    let bad = || {
+        Error::InvalidConfig(format!(
+            "bad time '{spec}' (expected unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ)"
+        ))
+    };
+    let (date, time) = match spec.split_once(['T', ' ']) {
+        Some((d, t)) => (d, Some(t.trim_end_matches('Z'))),
+        None => (spec, None),
+    };
+    let mut parts = date.split('-');
+    let (year, month, day) = (
+        parts.next().and_then(|v| v.parse::<i64>().ok()).ok_or_else(bad)?,
+        parts.next().and_then(|v| v.parse::<u32>().ok()).ok_or_else(bad)?,
+        parts.next().and_then(|v| v.parse::<u32>().ok()).ok_or_else(bad)?,
+    );
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(bad());
+    }
+    let days = retention::days_from_civil(year, month, day);
+    if days < 0 || retention::civil_from_unix((days as u64) * 86_400) != (year, month, day) {
+        return Err(bad());
+    }
+    let secs = match time {
+        None => 86_399, // end of day
+        Some(t) => {
+            let mut tp = t.split(':');
+            let h: u64 = tp.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+            let m: u64 = tp.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+            let sec: u64 = tp.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if h > 23 || m > 59 || sec > 60 {
+                return Err(bad());
+            }
+            h * 3600 + m * 60 + sec
+        }
+    };
+    Ok((days as u64) * 86_400 + secs)
 }
 
 /// Storage backend. `LocalStore` (dedup chunk store) and
@@ -1281,6 +1720,14 @@ pub struct BackupStats {
     pub stored_bytes_referenced: u64,
     pub encrypted: bool,
     pub key_generation: Option<u32>,
+    /// Parent snapshot id recorded in the manifest (Phase 8).
+    pub parent_id: Option<String>,
+    /// Files whose contents were not re-read because size+mtime
+    /// matched the scan and every chunk was already stored
+    /// (incremental fast path, Phase 8).
+    pub files_unchanged: usize,
+    /// Plain bytes not re-read thanks to the fast path.
+    pub bytes_not_read: u64,
 }
 
 impl BackupStats {
@@ -1302,6 +1749,60 @@ pub struct GcReport {
     pub unreferenced: Vec<(String, u64)>,
     pub reclaimable_bytes: u64,
     pub deleted_chunks: usize,
+}
+
+/// Outcome of a retention prune (Phase 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub plan: RetentionPlan,
+    /// Snapshot ids actually deleted (empty on dry-run).
+    pub deleted: Vec<String>,
+}
+
+/// What to do when a restore target already exists (Phase 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwritePolicy {
+    /// Refuse the whole restore, writing nothing (CLI default;
+    /// the CLI prompts first when attached to a terminal).
+    Fail,
+    /// Keep existing files, restore the rest.
+    SkipExisting,
+    /// Replace existing files.
+    Overwrite,
+}
+
+/// Options for restore v2 (Phase 10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOptions {
+    /// Selective restore: relative paths, directory prefixes, or
+    /// glob patterns (`docs/*.txt`). Empty = everything. A
+    /// selector matching nothing is an error, never silent.
+    pub only: Vec<PathBuf>,
+    pub overwrite: OverwritePolicy,
+    /// Report what would happen; write nothing.
+    pub dry_run: bool,
+}
+
+impl Default for RestoreOptions {
+    fn default() -> Self {
+        RestoreOptions { only: Vec::new(), overwrite: OverwritePolicy::Fail, dry_run: false }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub snapshot_id: String,
+    pub dry_run: bool,
+    /// Files written (or that would be written on dry-run).
+    pub restored: usize,
+    pub bytes_restored: u64,
+    /// Existing files kept under `SkipExisting`.
+    pub skipped_existing: Vec<PathBuf>,
+    /// Existing files already byte-identical to the snapshot.
+    pub skipped_identical: Vec<PathBuf>,
+    /// Existing files that block a `Fail` restore.
+    pub conflicts: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1327,6 +1828,29 @@ pub struct DrillReport {
 impl VerifyReport {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
+    }
+}
+
+/// Integrity scrub (Phase 31): every chunk blob physically in the
+/// store is decoded and hash-checked against its content address,
+/// referenced or not — catches bit-rot in chunks no current
+/// snapshot references (which `verify` would never read), and
+/// reports unreferenced chunks for `gc`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub chunks_present: usize,
+    pub chunks_checked: usize,
+    pub referenced_chunks: usize,
+    pub unreferenced_chunks: usize,
+    /// Plain bytes recovered from checked chunks.
+    pub plain_bytes: u64,
+    /// "<hash>: <error>" per corrupt/unreadable chunk.
+    pub corrupt: Vec<String>,
+}
+
+impl ScrubReport {
+    pub fn is_ok(&self) -> bool {
+        self.corrupt.is_empty()
     }
 }
 
@@ -1491,14 +2015,66 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Newest snapshot in the store, optionally for one device.
+    pub fn latest_snapshot(&self, device_id: Option<&str>) -> Result<Option<Snapshot>> {
+        let snapshots = self.list_snapshots()?;
+        Ok(snapshots
+            .into_iter()
+            .filter(|s| device_id.is_none() || s.device_id.as_deref() == device_id)
+            .max_by(|a, b| a.order_key().cmp(&b.order_key())))
+    }
+
     /// Back up `snapshot`'s files from `source_root`: chunk, hash,
     /// compress and dedup into `chunks/<sha256>`, then write the
     /// manifest last (a crash mid-backup leaves only unreferenced
     /// chunks for GC, never a half-visible snapshot).
+    ///
+    /// Incremental fast path (Phase 8, plaintext only): a file
+    /// whose size+mtime still match the scan entry and whose every
+    /// chunk is already in the store is not re-read at all. Any
+    /// doubt (mtime moved, chunk missing, encrypted snapshot,
+    /// legacy entry without mtime) falls back to reading and
+    /// re-chunking the file, so the manifest always describes the
+    /// bytes that were actually verified or quick-checked.
     pub fn put_snapshot_with_stats(
         &self,
         snapshot: &Snapshot,
         source_root: &Path,
+    ) -> Result<BackupStats> {
+        self.put_snapshot_resolved(snapshot, &|rel| source_root.join(rel))
+    }
+
+    /// Store a multi-root snapshot (Phases 18-19): file paths are
+    /// `<label>/<relative path>` and each label maps to its source
+    /// root. A single empty label means the legacy unprefixed layout.
+    pub fn put_snapshot_multi(
+        &self,
+        snapshot: &Snapshot,
+        roots: &[(String, PathBuf)],
+    ) -> Result<BackupStats> {
+        let roots: Vec<(String, PathBuf)> = roots.to_vec();
+        self.put_snapshot_resolved(snapshot, &move |rel| {
+            if roots.len() == 1 && roots[0].0.is_empty() {
+                return roots[0].1.join(rel);
+            }
+            let mut parts = rel.components();
+            if let Some(first) = parts.next() {
+                let label = first.as_os_str().to_string_lossy();
+                if let Some((_, root)) = roots.iter().find(|(l, _)| l == label.as_ref()) {
+                    let rest: PathBuf = parts.collect();
+                    return root.join(rest);
+                }
+            }
+            // Unknown label: resolve under the first root so the read
+            // fails loudly with the path, never silently skips.
+            roots.first().map(|(_, r)| r.join(rel)).unwrap_or_else(|| rel.to_path_buf())
+        })
+    }
+
+    fn put_snapshot_resolved(
+        &self,
+        snapshot: &Snapshot,
+        resolve: &dyn Fn(&Path) -> PathBuf,
     ) -> Result<BackupStats> {
         self.chunker.validate()?;
         let mut finalized = snapshot.clone();
@@ -1507,24 +2083,67 @@ impl LocalStore {
             finalized.encrypted = true;
             finalized.key_generation = Some(vault.active_generation);
         }
+        // Parent link (Phase 8): chain onto this device's previous
+        // snapshot unless the caller already set one.
+        if finalized.parent_id.is_none() {
+            if let Ok(Some(previous)) = self.latest_snapshot(finalized.device_id.as_deref()) {
+                if previous.id != finalized.id {
+                    finalized.parent_id = Some(previous.id);
+                }
+            }
+        }
         let mut stats = BackupStats {
             snapshot_id: snapshot.id.clone(),
             files: snapshot.files.len(),
             encrypted: finalized.encrypted,
             key_generation: finalized.key_generation,
+            parent_id: finalized.parent_id.clone(),
             ..Default::default()
         };
         let codec_name = if self.compression_level == 0 { "none" } else { "deflate" };
-        let mut counted: Vec<String> = Vec::new();
+        // hash -> (codec, stored_length) of the blob actually stored,
+        // so every chunk ref in the manifest describes reality even
+        // when the blob predates a compression-level change.
+        let mut stored: BTreeMap<String, (String, u64)> = BTreeMap::new();
         for file in &mut finalized.files {
-            let bytes = fs::read(source_root.join(&file.relative_path))?;
+            stats.plain_bytes += file.size;
+            if !finalized.encrypted && self.file_unchanged_in_store(file, &resolve(&file.relative_path)) {
+                stats.files_unchanged += 1;
+                stats.bytes_not_read += file.size;
+                for chunk in &mut file.chunks {
+                    stats.chunk_refs += 1;
+                    if !stored.contains_key(&chunk.hash) {
+                        let (codec, len) = self.stored_chunk_info(&chunk.hash)?;
+                        stored.insert(chunk.hash.clone(), (codec, len));
+                        stats.chunks_unique += 1;
+                        stats.chunks_deduped += 1;
+                        stats.stored_bytes_referenced += len;
+                    }
+                    let (codec, len) = &stored[&chunk.hash];
+                    chunk.codec = codec.clone();
+                    chunk.stored_length = *len;
+                }
+                continue;
+            }
+            let bytes = fs::read(resolve(&file.relative_path))?;
             file.size = bytes.len() as u64;
             file.hash = if finalized.encrypted {
                 self.require_vault("encrypted backup")?.file_hash(&bytes)
             } else {
                 format!("sha256:{}", sha256_hex(&bytes))
             };
-            stats.plain_bytes += file.size;
+            // Refresh mtime from the file we just read.
+            if let Ok(meta) = fs::metadata(resolve(&file.relative_path)) {
+                if let Some((secs, nanos)) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| (d.as_secs(), d.subsec_nanos()))
+                {
+                    file.mtime_unix = secs;
+                    file.mtime_nanos = nanos;
+                }
+            }
             let mut refs = chunk_data(&bytes, &self.chunker, codec_name);
             for chunk in &mut refs {
                 stats.chunk_refs += 1;
@@ -1539,28 +2158,30 @@ impl LocalStore {
                     (hash, used.as_str().to_string(), blob)
                 };
                 chunk.hash = hash;
-                chunk.codec = codec;
-                chunk.stored_length = blob.len() as u64;
-                if counted.contains(&chunk.hash) {
+                if let Some((codec, len)) = stored.get(&chunk.hash) {
+                    chunk.codec = codec.clone();
+                    chunk.stored_length = *len;
                     continue;
                 }
-                counted.push(chunk.hash.clone());
-                stats.chunks_unique += 1;
-                stats.stored_bytes_referenced += blob.len() as u64;
                 if self.write_chunk_blob(&chunk.hash, &blob)? {
                     stats.chunks_new += 1;
                     stats.stored_bytes_new += blob.len() as u64;
+                    stored.insert(chunk.hash.clone(), (codec, blob.len() as u64));
                 } else {
                     stats.chunks_deduped += 1;
-                    // Manifest must describe the blob actually stored,
-                    // which may predate a compression-level change.
-                    let existing = self.read_chunk_blob(&chunk.hash)?;
-                    chunk.codec = blob_codec_name(&existing)?;
-                    chunk.stored_length = existing.len() as u64;
+                    let info = self.stored_chunk_info(&chunk.hash)?;
+                    stored.insert(chunk.hash.clone(), info);
                 }
+                stats.chunks_unique += 1;
+                let (codec, len) = &stored[&chunk.hash];
+                chunk.codec = codec.clone();
+                chunk.stored_length = *len;
+                stats.stored_bytes_referenced += *len;
             }
             file.chunks = refs;
         }
+        // plain_bytes was summed from scan sizes; recompute exactly.
+        stats.plain_bytes = finalized.files.iter().map(|f| f.size).sum();
         // Re-putting an id replaces it; drop any legacy copied files.
         let legacy_files = self.snapshots_dir().join(&finalized.id).join("files");
         if legacy_files.exists() {
@@ -1568,6 +2189,84 @@ impl LocalStore {
         }
         self.write_manifest(&finalized)?;
         Ok(stats)
+    }
+
+    /// Quick-check for the incremental fast path: the source file
+    /// still has the scanned size+mtime, the scan hash is plain
+    /// SHA-256, the chunk index covers the file, and every chunk
+    /// blob is already in the store.
+    fn file_unchanged_in_store(&self, file: &FileEntry, source_path: &Path) -> bool {
+        if file.mtime_unix == 0 || !file.hash.starts_with("sha256:") {
+            return false;
+        }
+        let mut offset = 0u64;
+        for chunk in &file.chunks {
+            if chunk.offset != offset || !self.has_chunk(&chunk.hash) {
+                return false;
+            }
+            offset += chunk.length;
+        }
+        if offset != file.size {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(source_path) else {
+            return false;
+        };
+        if meta.len() != file.size {
+            return false;
+        }
+        match meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        {
+            Some(d) => d.as_secs() == file.mtime_unix && d.subsec_nanos() == file.mtime_nanos,
+            None => false,
+        }
+    }
+
+    /// (codec, stored length) of a stored chunk blob, reading only
+    /// its header.
+    fn stored_chunk_info(&self, hash: &str) -> Result<(String, u64)> {
+        use std::io::Read;
+        let path = self.chunk_path(hash)?;
+        let len = fs::metadata(&path)
+            .map_err(|_| Error::NotFound(format!("chunk {hash} in local store")))?
+            .len();
+        let mut head = Vec::new();
+        fs::File::open(&path)?.take(256).read_to_end(&mut head)?;
+        Ok((blob_codec_name(&head)?, len))
+    }
+
+    /// Delete one snapshot's manifest (and legacy copied files).
+    /// Chunks are left for `gc`, which only removes chunks no
+    /// remaining manifest references.
+    pub fn delete_snapshot(&self, snapshot_id: &str) -> Result<()> {
+        Self::check_snapshot_id(snapshot_id)?;
+        let dir = self.snapshots_dir().join(snapshot_id);
+        if !dir.join("manifest.txt").exists() {
+            return Err(Error::NotFound(format!("snapshot {snapshot_id}")));
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// Retention prune (Phase 17): plan against the policy and,
+    /// unless `dry_run`, delete the pruned snapshots' manifests.
+    /// Chunks are reclaimed by a separate `gc` so the two steps
+    /// can be reviewed independently.
+    pub fn prune(&self, policy: &RetentionPolicy, dry_run: bool) -> Result<PruneReport> {
+        let snapshots = self.list_snapshots()?;
+        let plan = plan_retention(&snapshots, policy);
+        let mut report = PruneReport { dry_run, plan, deleted: Vec::new() };
+        if !dry_run {
+            for id in report.plan.prune_ids() {
+                let id = id.to_string();
+                self.delete_snapshot(&id)?;
+                report.deleted.push(id);
+            }
+        }
+        Ok(report)
     }
 
     /// Check a file hash, using the vault for keyed (`hmac-sha256:`)
@@ -1623,6 +2322,49 @@ impl LocalStore {
                 Ok(report)
             }
         }
+    }
+
+    /// Integrity scrub (Phase 31): decode + hash-check every chunk
+    /// blob in the store, referenced or not. Encrypted chunks need
+    /// an unlocked vault; without one they are reported corrupt
+    /// with the unlock instruction (never silently skipped).
+    pub fn scrub(&self) -> Result<ScrubReport> {
+        let referenced = self.chunk_refcounts()?;
+        let mut report = ScrubReport {
+            referenced_chunks: referenced.len(),
+            ..Default::default()
+        };
+        let dir = self.chunks_dir();
+        if !dir.exists() {
+            return Ok(report);
+        }
+        let mut names: Vec<String> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name().to_string_lossy().to_string();
+            if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        for name in names {
+            report.chunks_present += 1;
+            if !referenced.contains_key(&name) {
+                report.unreferenced_chunks += 1;
+            }
+            match fs::read(dir.join(&name)) {
+                Ok(blob) => {
+                    match crypto::decode_chunk_blob_any(&blob, Some(&name), self.vault.as_ref()) {
+                        Ok(plain) => {
+                            report.chunks_checked += 1;
+                            report.plain_bytes += plain.len() as u64;
+                        }
+                        Err(e) => report.corrupt.push(format!("{name}: {e}")),
+                    }
+                }
+                Err(e) => report.corrupt.push(format!("{name}: read failed: {e}")),
+            }
+        }
+        Ok(report)
     }
 
     /// Reference counts per chunk hash across all snapshot manifests.
@@ -1786,6 +2528,164 @@ impl LocalStore {
         }
         Ok(plain)
     }
+    /// Restore v2 (Phase 10): selective (`only` paths / directory
+    /// prefixes / globs), overwrite safety, dry-run, mtime
+    /// preservation. Selected files are decrypt+hash verified
+    /// before anything is written, so a wrong key or corrupt chunk
+    /// cannot leave a partial tree. With `OverwritePolicy::Fail`
+    /// any existing differing target aborts the whole restore
+    /// (nothing written) with the conflicts listed; existing
+    /// byte-identical files are skipped under every policy.
+    pub fn restore_with_options(
+        &self,
+        snapshot_id: &str,
+        dest: &Path,
+        options: &RestoreOptions,
+    ) -> Result<RestoreReport> {
+        let snapshot = self.get_snapshot(snapshot_id)?;
+        let selected = select_files(&snapshot, &options.only)?;
+
+        // Verify everything selected before writing anything.
+        let mut checked = Vec::new();
+        for file in &selected {
+            let bytes = self.read_file_bytes(&snapshot, file, &mut checked)?;
+            self.verify_file_hash(file, &bytes)?;
+        }
+
+        let mut report = RestoreReport {
+            snapshot_id: snapshot.id.clone(),
+            dry_run: options.dry_run,
+            ..Default::default()
+        };
+        let mut to_write: Vec<&FileEntry> = Vec::new();
+        for file in &selected {
+            let target = safe_join(dest, &file.relative_path)?;
+            if target.exists() {
+                if self.existing_is_identical(file, &target) {
+                    report.skipped_identical.push(file.relative_path.clone());
+                    continue;
+                }
+                match options.overwrite {
+                    OverwritePolicy::Fail => {
+                        report.conflicts.push(file.relative_path.clone());
+                        continue;
+                    }
+                    OverwritePolicy::SkipExisting => {
+                        report.skipped_existing.push(file.relative_path.clone());
+                        continue;
+                    }
+                    OverwritePolicy::Overwrite => {}
+                }
+            }
+            to_write.push(file);
+        }
+        if !report.conflicts.is_empty() && !options.dry_run {
+            let list: Vec<String> =
+                report.conflicts.iter().map(|p| p.display().to_string()).collect();
+            return Err(Error::InvalidConfig(format!(
+                "restore aborted, {} existing file(s) would be overwritten: {} \
+                 (re-run with --overwrite to replace, or --skip-existing to keep them)",
+                list.len(),
+                list.join(", ")
+            )));
+        }
+
+        for file in &to_write {
+            report.restored += 1;
+            report.bytes_restored += file.size;
+            if options.dry_run {
+                continue;
+            }
+            let bytes = self.read_file_bytes(&snapshot, file, &mut checked)?;
+            self.verify_file_hash(file, &bytes)?;
+            let to = safe_join(dest, &file.relative_path)?;
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&to, &bytes)?;
+            if file.mtime_unix != 0 {
+                if let Ok(handle) = fs::File::options().write(true).open(&to) {
+                    let when = UNIX_EPOCH
+                        + std::time::Duration::new(file.mtime_unix, file.mtime_nanos);
+                    let _ = handle.set_modified(when);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Preflight for the CLI prompt: which selected targets already
+    /// exist and differ, without verifying or writing anything.
+    pub fn restore_conflicts(
+        &self,
+        snapshot_id: &str,
+        dest: &Path,
+        only: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
+        let snapshot = self.get_snapshot(snapshot_id)?;
+        let selected = select_files(&snapshot, only)?;
+        let mut conflicts = Vec::new();
+        for file in selected {
+            let target = safe_join(dest, &file.relative_path)?;
+            if target.exists() && !self.existing_is_identical(file, &target) {
+                conflicts.push(file.relative_path.clone());
+            }
+        }
+        Ok(conflicts)
+    }
+
+    fn existing_is_identical(&self, file: &FileEntry, target: &Path) -> bool {
+        let Ok(meta) = fs::metadata(target) else { return false };
+        if !meta.is_file() || meta.len() != file.size {
+            return false;
+        }
+        match fs::read(target) {
+            Ok(bytes) => self.verify_file_hash(file, &bytes).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Select files for a selective restore. Each selector is a
+/// relative file path, a directory prefix, or a glob (`*`, `?`,
+/// `**`, `[...]`; matched against the `/`-separated relative
+/// path). A selector matching nothing is an error.
+pub(crate) fn select_files<'a>(
+    snapshot: &'a Snapshot,
+    only: &[PathBuf],
+) -> Result<Vec<&'a FileEntry>> {
+    if only.is_empty() {
+        return Ok(snapshot.files.iter().collect());
+    }
+    let mut selected: Vec<&FileEntry> = Vec::new();
+    for selector in only {
+        let selector_str = ignore::path_to_slash(selector);
+        let is_glob = selector_str.contains(['*', '?', '[']);
+        let mut matched = 0;
+        for file in &snapshot.files {
+            let hit = if is_glob {
+                ignore::glob_match(&selector_str, &ignore::path_to_slash(&file.relative_path))
+            } else {
+                file.relative_path == *selector
+                    || file.relative_path.starts_with(selector)
+            };
+            if hit {
+                matched += 1;
+                if !selected.iter().any(|f| f.relative_path == file.relative_path) {
+                    selected.push(file);
+                }
+            }
+        }
+        if matched == 0 {
+            return Err(Error::NotFound(format!(
+                "no file in snapshot {} matches '{}'",
+                snapshot.id,
+                selector.display()
+            )));
+        }
+    }
+    selected.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(selected)
 }
 
 impl SnapshotStore for LocalStore {
@@ -1806,34 +2706,19 @@ impl SnapshotStore for LocalStore {
                 out.push(self.parse_manifest_maybe_encrypted(&fs::read_to_string(path)?)?);
             }
         }
-        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
         Ok(out)
     }
 
+    /// Trait restore overwrites (library convenience); the CLI
+    /// uses `restore_with_options` with the safe `Fail` default.
     fn restore(&self, snapshot_id: &str, dest: &Path) -> Result<usize> {
-        let snapshot = self.get_snapshot(snapshot_id)?;
-        // Verify (decrypt + hash) everything before writing anything,
-        // so a wrong key or corrupt chunk cannot leave a partial tree.
-        let drill = self.verify_one(&snapshot);
-        if !drill.is_ok() {
-            return Err(Error::Integrity(format!(
-                "restore aborted before writing: {}",
-                drill.errors.join("; ")
-            )));
-        }
-        let mut checked = Vec::new();
-        let mut count = 0;
-        for file in &snapshot.files {
-            let bytes = self.read_file_bytes(&snapshot, file, &mut checked)?;
-            self.verify_file_hash(file, &bytes)?;
-            let to = safe_join(dest, &file.relative_path)?;
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&to, &bytes)?;
-            count += 1;
-        }
-        Ok(count)
+        let report = self.restore_with_options(
+            snapshot_id,
+            dest,
+            &RestoreOptions { overwrite: OverwritePolicy::Overwrite, ..Default::default() },
+        )?;
+        Ok(report.restored + report.skipped_identical.len())
     }
 }
 
@@ -1868,8 +2753,12 @@ pub(crate) fn blob_codec_name(blob: &[u8]) -> Result<String> {
 }
 
 /// Manifest format v2 (plaintext) / v3 (encrypted envelope, Phase 28): header keys, then per file a `file` line
-/// followed by its `chunk` index lines (see chunking.rs). Format v1
-/// manifests (no format/chunk lines, fnv1a file hashes) still parse.
+/// followed by its `chunk` index lines (see chunking.rs). Phase 8
+/// adds a `parent=<snapshot-id>` header and a per-file
+/// `stat\t<mtime_unix>\t<mtime_nanos>` line; both are additive —
+/// older builds ignore unknown header keys and non-`file`/`chunk`
+/// lines, and format v1 manifests (no format/chunk lines, fnv1a
+/// file hashes) still parse here.
 pub(crate) fn manifest_text(s: &Snapshot) -> String {
     let mut out = format!(
         "format=2\nid={}\ncreated_unix={}\nprofile={}\ndevice={}\n",
@@ -1880,6 +2769,9 @@ pub(crate) fn manifest_text(s: &Snapshot) -> String {
     );
     if let Some(id) = &s.device_id {
         out.push_str(&format!("device_id={id}\n"));
+    }
+    if let Some(parent) = &s.parent_id {
+        out.push_str(&format!("parent={parent}\n"));
     }
     if s.encrypted {
         out.push_str(&format!("encryption={}\n", crypto::ENCRYPTION_ALG));
@@ -1894,6 +2786,9 @@ pub(crate) fn manifest_text(s: &Snapshot) -> String {
             f.hash,
             f.relative_path.display()
         ));
+        if f.mtime_unix != 0 || f.mtime_nanos != 0 {
+            out.push_str(&format!("stat\t{}\t{}\n", f.mtime_unix, f.mtime_nanos));
+        }
         for chunk in &f.chunks {
             out.push_str(&chunk.to_index_line());
             out.push('\n');
@@ -1906,6 +2801,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
     let (mut id, mut created, mut profile, mut device, mut device_id) =
         (String::new(), 0u64, Profile::Personal, String::new(), None);
     let (mut encrypted, mut key_generation) = (false, None);
+    let mut parent_id: Option<String> = None;
     let mut files: Vec<FileEntry> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("file\t") {
@@ -1920,7 +2816,15 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
                 hash: parts[1].to_string(),
                 relative_path: PathBuf::from(parts[2]),
                 chunks: Vec::new(),
+                mtime_unix: 0,
+                mtime_nanos: 0,
             });
+        } else if let Some(rest) = line.strip_prefix("stat\t") {
+            let mut parts = rest.split('\t');
+            if let Some(file) = files.last_mut() {
+                file.mtime_unix = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                file.mtime_nanos = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            }
         } else if line.starts_with("chunk\t") {
             let chunk = ChunkRef::from_index_line(line)?;
             let file = files.last_mut().ok_or_else(|| {
@@ -1942,6 +2846,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
                 "profile" => profile = Profile::parse(v)?,
                 "device" => device = v.to_string(),
                 "device_id" => device_id = Some(v.to_string()),
+                "parent" => parent_id = Some(v.to_string()).filter(|p| !p.is_empty()),
                 "encryption" => encrypted = v == crypto::ENCRYPTION_ALG,
                 "key_generation" => key_generation = v.parse().ok(),
                 _ => {}
@@ -1951,7 +2856,7 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Snapshot> {
     if id.is_empty() {
         return Err(Error::InvalidConfig("manifest missing id".into()));
     }
-    Ok(Snapshot { id, created_unix: created, profile, device_name: device, device_id, encrypted, key_generation, files })
+    Ok(Snapshot { id, created_unix: created, profile, device_name: device, device_id, parent_id, encrypted, key_generation, files })
 }
 
 /// SHA-256 (Phase 5 content addressing).
@@ -2012,12 +2917,134 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Options for one scan (Phases 8-9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Extra exclude patterns (CLI `--exclude`), highest precedence.
+    pub exclude: Vec<String>,
+    /// Extra include patterns (CLI `--include`), highest precedence.
+    pub include: Vec<String>,
+    /// Override config `exclude_presets` for this scan.
+    pub use_presets: Option<bool>,
+    /// Parent snapshot id to record (Phase 8). `LocalStore` fills
+    /// this in automatically on backup when left `None`.
+    pub parent_id: Option<String>,
+    /// Bypass the scan cache read (still refresh it): every file is
+    /// re-read and re-hashed. Use when mtimes cannot be trusted.
+    pub full_scan: bool,
+    /// Do not read or write the scan cache at all.
+    pub no_cache: bool,
+}
+
+/// What a scan did, beyond the snapshot itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub files_included: usize,
+    /// Files/directories skipped by exclude rules (a pruned
+    /// directory counts once, not per contained file).
+    pub excluded: usize,
+    /// Symlinks skipped because `follow_symlinks` is off, plus
+    /// non-regular files (sockets, fifos, devices).
+    pub skipped_special: usize,
+    /// Files reused from the scan cache without reading contents.
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    /// Content bytes actually read during the scan.
+    pub bytes_read: u64,
+    /// `.tbignore` files applied.
+    pub tbignore_files: usize,
+}
+
 /// Walk a source tree and build a snapshot manifest (files only),
 /// with SHA-256 file hashes and a chunk index per file.
 pub fn scan_snapshot(cfg: &Config, source_root: &Path) -> Result<Snapshot> {
-    let mut files = Vec::new();
-    collect(cfg, source_root, source_root, &mut files)?;
+    Ok(scan_snapshot_with_options(cfg, source_root, &ScanOptions::default())?.0)
+}
+
+/// Scan with exclude/include rules, `.tbignore` files, profile
+/// presets and the incremental scan cache (Phases 8-9).
+///
+/// Cache trust model (rsync-style quick check): a file whose size
+/// and mtime (second + nanosecond) match the cache entry for this
+/// source root + chunker config is assumed unchanged and its
+/// recorded hash/chunk index is reused without reading it. A file
+/// modified while preserving size and mtime would be missed;
+/// `full_scan` (CLI `--full-scan`) re-reads everything. The cache
+/// lives at `<store>/scan-cache/<hash>.txt`, holds only paths,
+/// sizes, mtimes and plain SHA-256 hashes, and is refreshed on
+/// every scan. Corrupt or stale-format caches are ignored, never
+/// an error.
+pub fn scan_snapshot_with_options(
+    cfg: &Config,
+    source_root: &Path,
+    options: &ScanOptions,
+) -> Result<(Snapshot, ScanReport)> {
+    if !source_root.is_dir() {
+        return Err(Error::NotFound(format!(
+            "source {} is not a directory",
+            source_root.display()
+        )));
+    }
+    // Base rules, lowest precedence first. `.tbignore` rules are
+    // layered per directory during the walk; CLI rules go last, so
+    // they are appended after the walk's rule stack at decision
+    // time (see `decide` in the walker).
+    let mut base_rules = RuleSet::new();
+    if options.use_presets.unwrap_or(cfg.exclude_presets) {
+        base_rules.extend_patterns(
+            &ignore::preset_patterns(cfg.profile)
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            Path::new(""),
+            &format!("preset:{}", cfg.profile.as_str()),
+        );
+    }
+    base_rules.extend_patterns(&cfg.exclude, Path::new(""), "config:exclude");
+    // Config include = negation rules after excludes.
+    base_rules.extend_patterns(
+        &cfg.include.iter().map(|p| negate_pattern(p)).collect::<Vec<_>>(),
+        Path::new(""),
+        "config:include",
+    );
+    let mut cli_rules = RuleSet::new();
+    cli_rules.extend_patterns(&options.exclude, Path::new(""), "cli:exclude");
+    cli_rules.extend_patterns(
+        &options.include.iter().map(|p| negate_pattern(p)).collect::<Vec<_>>(),
+        Path::new(""),
+        "cli:include",
+    );
+
+    let cache_path = ScanCache::path_for(&cfg.store_dir, source_root, cfg);
+    let cache = if options.full_scan || options.no_cache {
+        ScanCache::default()
+    } else {
+        ScanCache::load(&cache_path)
+    };
+
+    let mut walker = Walker {
+        cfg,
+        base_rules,
+        cli_rules,
+        cache: &cache,
+        new_cache: ScanCache::default(),
+        report: ScanReport::default(),
+        files: Vec::new(),
+        visited_dirs: if cfg.follow_symlinks {
+            fs::canonicalize(source_root).map(|c| vec![c]).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
+    };
+    walker.walk(source_root, Path::new(""), &RuleSet::new())?;
+    let Walker { mut files, report, new_cache, .. } = walker;
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    if !options.no_cache {
+        // Best effort: a cache write failure must not fail a backup.
+        let _ = new_cache.save(&cache_path);
+    }
+
     let created = now_unix();
     // Nanosecond suffix: two backups in the same second must not
     // overwrite each other's manifest.
@@ -2025,37 +3052,439 @@ pub fn scan_snapshot(cfg: &Config, source_root: &Path) -> Result<Snapshot> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    Ok(Snapshot {
+    let snapshot = Snapshot {
         id: format!("snap-{created}-{nanos:09}"),
         created_unix: created,
         profile: cfg.profile,
         device_name: cfg.device_name.clone(),
         device_id: cfg.device_id.clone(),
+        parent_id: options.parent_id.clone(),
         encrypted: cfg.encryption,
         key_generation: None,
         files,
-    })
+    };
+    Ok((snapshot, report))
 }
 
-fn collect(cfg: &Config, root: &Path, dir: &Path, out: &mut Vec<FileEntry>) -> Result<()> {
-    let codec = if cfg.compression_level == 0 { "none" } else { "deflate" };
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect(cfg, root, &path, out)?;
-        } else if path.is_file() {
-            let bytes = fs::read(&path)?;
-            out.push(FileEntry {
-                relative_path: path.strip_prefix(root).unwrap_or(&path).to_path_buf(),
-                size: bytes.len() as u64,
-                hash: format!("sha256:{}", sha256_hex(&bytes)),
-                chunks: chunk_data(&bytes, &cfg.chunker_config(), codec),
-            });
+/// Scan several labelled roots into one snapshot (Phases 18-19:
+/// config sources + known folders + db-dump staging). File paths
+/// are prefixed with the root label (`Documents/report.pdf`,
+/// `db-dumps/app.dump`) so restores keep roots apart and selective
+/// restore can target one root. A single root with an empty label
+/// keeps the legacy unprefixed layout. Labels must be unique,
+/// non-empty (unless single-root), and contain no path separators.
+pub fn scan_snapshot_roots(
+    cfg: &Config,
+    roots: &[(String, PathBuf)],
+    options: &ScanOptions,
+) -> Result<(Snapshot, ScanReport)> {
+    if roots.is_empty() {
+        return Err(Error::InvalidConfig("no backup roots given".into()));
+    }
+    let single_unlabelled = roots.len() == 1 && roots[0].0.is_empty();
+    let mut seen: Vec<&str> = Vec::new();
+    for (label, _) in roots {
+        if !single_unlabelled
+            && (label.is_empty()
+                || label == "."
+                || label == ".."
+                || label.contains('/')
+                || label.contains('\\'))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "invalid backup root label '{label}' (single path component required)"
+            )));
+        }
+        if seen.contains(&label.as_str()) {
+            return Err(Error::InvalidConfig(format!(
+                "duplicate backup root label '{label}'"
+            )));
+        }
+        seen.push(label);
+    }
+    let mut files: Vec<FileEntry> = Vec::new();
+    let mut report = ScanReport::default();
+    for (label, root) in roots {
+        let (snap, one) = scan_snapshot_with_options(cfg, root, options)?;
+        report.files_included += one.files_included;
+        report.excluded += one.excluded;
+        report.skipped_special += one.skipped_special;
+        report.cache_hits += one.cache_hits;
+        report.cache_misses += one.cache_misses;
+        report.bytes_read += one.bytes_read;
+        report.tbignore_files += one.tbignore_files;
+        for mut file in snap.files {
+            if !single_unlabelled {
+                file.relative_path = Path::new(label).join(&file.relative_path);
+            }
+            files.push(file);
         }
     }
-    Ok(())
+    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    let created = now_unix();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let snapshot = Snapshot {
+        id: format!("snap-{created}-{nanos:09}"),
+        created_unix: created,
+        profile: cfg.profile,
+        device_name: cfg.device_name.clone(),
+        device_id: cfg.device_id.clone(),
+        parent_id: options.parent_id.clone(),
+        encrypted: cfg.encryption,
+        key_generation: None,
+        files,
+    };
+    Ok((snapshot, report))
 }
 
+/// Turn an include pattern into a negation rule, unless the user
+/// already wrote the `!` themselves.
+fn negate_pattern(pattern: &str) -> String {
+    if pattern.starts_with('!') || pattern.starts_with("\\!") {
+        pattern.to_string()
+    } else {
+        format!("!{pattern}")
+    }
+}
+
+struct Walker<'a> {
+    cfg: &'a Config,
+    base_rules: RuleSet,
+    cli_rules: RuleSet,
+    cache: &'a ScanCache,
+    new_cache: ScanCache,
+    report: ScanReport,
+    files: Vec<FileEntry>,
+    /// Canonical dirs already entered when following symlinks
+    /// (cycle protection).
+    visited_dirs: Vec<PathBuf>,
+}
+
+impl Walker<'_> {
+    /// Final decision: base rules, then `.tbignore` stack, then CLI.
+    fn decide(&self, tbignore: &RuleSet, rel: &Path, is_dir: bool) -> bool {
+        let mut decision = self.base_rules.decision(rel, is_dir);
+        if let Some(d) = tbignore.decision(rel, is_dir) {
+            decision = Some(d);
+        }
+        if let Some(d) = self.cli_rules.decision(rel, is_dir) {
+            decision = Some(d);
+        }
+        decision == Some(true)
+    }
+
+    fn has_negations(&self, tbignore: &RuleSet) -> bool {
+        self.base_rules.has_negations()
+            || tbignore.has_negations()
+            || self.cli_rules.has_negations()
+    }
+
+    fn walk(&mut self, dir: &Path, rel_dir: &Path, inherited: &RuleSet) -> Result<()> {
+        // Layer this directory's .tbignore over the inherited stack.
+        let mut rules = inherited.clone();
+        let tbignore_path = dir.join(".tbignore");
+        if tbignore_path.is_file() {
+            if let Ok(text) = fs::read_to_string(&tbignore_path) {
+                rules.extend_text(&text, rel_dir, ".tbignore");
+                self.report.tbignore_files += 1;
+            }
+        }
+
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<std::result::Result<_, _>>()?;
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap_or_default().to_os_string();
+            let rel = rel_dir.join(&name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => {
+                    self.report.skipped_special += 1;
+                    continue;
+                }
+            };
+            let is_symlink = meta.file_type().is_symlink();
+            if is_symlink && !self.cfg.follow_symlinks {
+                self.report.skipped_special += 1;
+                continue;
+            }
+            // Followed symlinks resolve to their target kind; a
+            // dangling link is skipped, never an error.
+            let target_meta = if is_symlink {
+                match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        self.report.skipped_special += 1;
+                        continue;
+                    }
+                }
+            } else {
+                meta
+            };
+
+            if target_meta.is_dir() {
+                if self.decide(&rules, &rel, true) {
+                    self.report.excluded += 1;
+                    if !self.has_negations(&rules) {
+                        continue; // prune: nothing beneath can return
+                    }
+                    // A negation might re-include something below:
+                    // descend, but the directory itself stays out.
+                }
+                if self.cfg.follow_symlinks {
+                    if let Ok(canonical) = fs::canonicalize(&path) {
+                        if self.visited_dirs.contains(&canonical) {
+                            self.report.skipped_special += 1;
+                            continue;
+                        }
+                        self.visited_dirs.push(canonical);
+                    }
+                }
+                self.walk(&path, &rel, &rules)?;
+            } else if target_meta.is_file() {
+                if self.decide(&rules, &rel, false) {
+                    self.report.excluded += 1;
+                    continue;
+                }
+                self.add_file(&path, &rel, &target_meta)?;
+            } else {
+                self.report.skipped_special += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, path: &Path, rel: &Path, meta: &fs::Metadata) -> Result<()> {
+        let size = meta.len();
+        let (mtime_unix, mtime_nanos) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let codec = if self.cfg.compression_level == 0 { "none" } else { "deflate" };
+
+        // Incremental fast path: size + mtime match the cache.
+        if mtime_unix != 0 {
+            if let Some(entry) = self.cache.entries.get(&ignore::path_to_slash(rel)) {
+                if entry.size == size
+                    && entry.mtime_unix == mtime_unix
+                    && entry.mtime_nanos == mtime_nanos
+                    && entry.chunks_cover(size)
+                {
+                    self.report.cache_hits += 1;
+                    self.report.files_included += 1;
+                    self.new_cache.entries.insert(
+                        ignore::path_to_slash(rel),
+                        entry.clone(),
+                    );
+                    self.files.push(FileEntry {
+                        relative_path: rel.to_path_buf(),
+                        size,
+                        hash: entry.hash.clone(),
+                        chunks: entry.chunks.clone(),
+                        mtime_unix,
+                        mtime_nanos,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
+        let bytes = fs::read(path)?;
+        self.report.cache_misses += 1;
+        self.report.bytes_read += bytes.len() as u64;
+        self.report.files_included += 1;
+        let entry = FileEntry {
+            relative_path: rel.to_path_buf(),
+            size: bytes.len() as u64,
+            hash: format!("sha256:{}", sha256_hex(&bytes)),
+            chunks: chunk_data(&bytes, &self.cfg.chunker_config(), codec),
+            mtime_unix,
+            mtime_nanos,
+        };
+        if mtime_unix != 0 {
+            self.new_cache.entries.insert(
+                ignore::path_to_slash(rel),
+                ScanCacheEntry {
+                    size: entry.size,
+                    mtime_unix,
+                    mtime_nanos,
+                    hash: entry.hash.clone(),
+                    chunks: entry.chunks.clone(),
+                },
+            );
+        }
+        self.files.push(entry);
+        Ok(())
+    }
+}
+
+/// Incremental scan cache (Phase 8). One file per (source root,
+/// chunker config) under `<store>/scan-cache/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanCache {
+    pub entries: BTreeMap<String, ScanCacheEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanCacheEntry {
+    pub size: u64,
+    pub mtime_unix: u64,
+    pub mtime_nanos: u32,
+    /// Plain `sha256:<hex>` file hash (scan-level; encrypted
+    /// backups replace it with a keyed hash when storing).
+    pub hash: String,
+    pub chunks: Vec<ChunkRef>,
+}
+
+impl ScanCacheEntry {
+    /// Chunk index is contiguous and covers exactly `size` bytes.
+    fn chunks_cover(&self, size: u64) -> bool {
+        let mut offset = 0u64;
+        for chunk in &self.chunks {
+            if chunk.offset != offset {
+                return false;
+            }
+            offset += chunk.length;
+        }
+        offset == size
+    }
+}
+
+impl ScanCache {
+    pub fn path_for(store_dir: &Path, source_root: &Path, cfg: &Config) -> PathBuf {
+        let canonical = fs::canonicalize(source_root)
+            .unwrap_or_else(|_| source_root.to_path_buf());
+        let key = format!(
+            "{}|{}|{}|{}",
+            canonical.display(),
+            cfg.chunk_min_bytes,
+            cfg.chunk_avg_bytes,
+            cfg.chunk_max_bytes
+        );
+        store_dir
+            .join("scan-cache")
+            .join(format!("{}.txt", sha256_hex(key.as_bytes())))
+    }
+
+    /// Load a cache file; any problem (missing, corrupt, old
+    /// format) yields an empty cache, never an error.
+    pub fn load(path: &Path) -> ScanCache {
+        let Ok(text) = fs::read_to_string(path) else {
+            return ScanCache::default();
+        };
+        Self::parse(&text).unwrap_or_default()
+    }
+
+    pub fn parse(text: &str) -> Option<ScanCache> {
+        let mut lines = text.lines();
+        if lines.next()? != "tb-scan-cache=1" {
+            return None;
+        }
+        let mut cache = ScanCache::default();
+        let mut current: Option<(String, ScanCacheEntry)> = None;
+        let flush = |current: &mut Option<(String, ScanCacheEntry)>, cache: &mut ScanCache| {
+            if let Some((path, entry)) = current.take() {
+                if entry.chunks_cover(entry.size) {
+                    cache.entries.insert(path, entry);
+                }
+            }
+        };
+        for line in lines {
+            if let Some(rest) = line.strip_prefix("file\t") {
+                flush(&mut current, &mut cache);
+                // file\t<size>\t<mtime>\t<nanos>\t<hash>\t<percent-encoded path>
+                let parts: Vec<&str> = rest.splitn(5, '\t').collect();
+                if parts.len() != 5 {
+                    return None;
+                }
+                current = Some((
+                    percent_decode(parts[4])?,
+                    ScanCacheEntry {
+                        size: parts[0].parse().ok()?,
+                        mtime_unix: parts[1].parse().ok()?,
+                        mtime_nanos: parts[2].parse().ok()?,
+                        hash: parts[3].to_string(),
+                        chunks: Vec::new(),
+                    },
+                ));
+            } else if line.starts_with("chunk\t") {
+                let chunk = ChunkRef::from_index_line(line).ok()?;
+                current.as_mut()?.1.chunks.push(chunk);
+            } else if !line.is_empty() {
+                return None;
+            }
+        }
+        flush(&mut current, &mut cache);
+        Some(cache)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("tb-scan-cache=1\n");
+        for (path, entry) in &self.entries {
+            out.push_str(&format!(
+                "file\t{}\t{}\t{}\t{}\t{}\n",
+                entry.size,
+                entry.mtime_unix,
+                entry.mtime_nanos,
+                entry.hash,
+                percent_encode(path)
+            ));
+            for chunk in &entry.chunks {
+                out.push_str(&chunk.to_index_line());
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, self.to_text())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
 
 #[cfg(test)]
 mod tests {
