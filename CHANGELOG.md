@@ -1,5 +1,100 @@
 # Changelog
 
+## v0.4.0 — Phases 8-10 + 14-20 + 31/34 (2026-12-19 night shift)
+- Phase 18: server pre/post backup hooks (shell, timeout, secret
+  scrubbing, post-hooks always run with TB_BACKUP_STATUS) and
+  database dumps (`name=command`, stdout captured into the snapshot
+  under `db-dumps/`, empty/failed dumps abort the backup).
+  Multi-root snapshots: all config sources are now backed up
+  (previously only the first); multiple roots are labelled
+  (`Documents/…`, `etc/…`) so restores keep them apart. Single
+  source keeps the legacy unprefixed layout.
+- Phase 19: personal known-folder presets (documents/desktop/
+  pictures/downloads/music/videos; XDG user-dirs on Linux,
+  OneDrive-aware on Windows, Movies on macOS), `folders list`,
+  missing folders warned + skipped.
+- Phase 20: schedule generators — systemd user service+timer,
+  launchd plist, Windows Task Scheduler XML + schtasks line;
+  specs daily/weekly/hourly/every; `--push`/`--scrub` chaining,
+  `--out`, user-level `--install`. docs/OPERATIONS.md.
+- Phase 31: `tb-backup scrub` decodes+hash-checks every chunk in
+  the store (referenced or not), corruption reporting, `--json`.
+- Phases 33/34 (partial/full): structured `<store>/backup.log`
+  with rotation, `backup --quiet`, `status --json` for monitoring
+  (works while locked).
+- Workspace version 0.1.0 -> 0.4.0. Android untouched (v0.3.2 APK
+  remains current; same pinned signer).
+- Tests: 84/84 (`cargo test --workspace`), incl. 9 new
+  phases_18_20 integration tests; encrypted CLI smoke with hooks +
+  dump + known folders + restore/drill/scrub/schedule.
+
+## Earlier unreleased tranche — Phases 8-10 + 14-17 (folded into v0.4.0)
+- Phase 8: parent-linked snapshot manifests (`parent=` header +
+  per-file `stat` mtime lines, additive/backward-compatible),
+  incremental scan cache (`<store>/scan-cache/`, size+mtime
+  quick-check, `--full-scan` bypass), plaintext fast path that
+  does not re-read unchanged files, `tb-backup diff`.
+- Phase 9: exclude/include glob rules (gitignore-like subset with
+  `**`, character classes, negation), `.tbignore` files (root +
+  nested), opt-in per-profile presets, config `exclude`/`include`/
+  `exclude_presets` + CLI `--exclude`/`--include`/`--presets`;
+  symlink skip/follow with cycle protection. docs/EXCLUDES.md.
+- Phase 10: restore v2 — selective restore (path/prefix/glob,
+  unknown selector errors), overwrite safety (abort + list
+  conflicts by default, terminal prompt, `--overwrite` /
+  `--skip-existing`, identical files skipped), `--dry-run`,
+  point-in-time `--at` / `latest`, mtime preservation. Same
+  options for remote `pull --to`. docs/SNAPSHOTS.md.
+- Phase 14: S3 multipart upload (initiate/parts/complete, abort
+  on failure) with per-part retry + backoff; threshold/part-size/
+  retries tunable via env. Default 8 MiB threshold/parts.
+- Phase 15: bandwidth limit (token bucket, `bandwidth_limit_kbps`),
+  bounded push/pull concurrency (`transfer_concurrency`, server 4 /
+  personal 2), progress reporting, `--concurrency` /
+  `--bandwidth-kbps` overrides.
+- Phase 16: remote dedup check — `push --dry-run` plan, bulk chunk
+  index (one LIST) for snapshots with >16 unique chunks.
+- Phase 17: retention keep-last/daily/weekly/monthly per device
+  (newest always kept), `tb-backup prune` dry-run by default,
+  `--apply`, `--remote`, `--gc-chunks` with partial-view and
+  wrong-prefix safeguards.
+- Android untouched in this tranche (v0.3.2 APK remains current).
+
+## v0.3.2 — Install-over rebuild (2026-12-18)
+- Android: rebuilt and re-signed with the pinned local debug keystore
+  (cert SHA-256 ef9c41ed…8054e, same as v0.3.0/v0.3.1) after an
+  "App not installed" rejection installing v0.3.1 over the older
+  GitHub-release build on Peter's phone. versionCode 5 /
+  versionName 0.3.2, so it installs over v0.3.1 keeping saved
+  config/keys. No code changes beyond the version bump.
+
+## v0.3.1 — Test bucket prefill (2026-12-18)
+- Android: connection form prefills endpoint https://bucket.pgwiz.cloud,
+  bucket backup-test, device peter-phone-test, region us-east-1 when no
+  saved value exists. No access/secret keys embedded; user pastes keys.
+  Saved configuration always wins. versionCode 4 / versionName 0.3.1,
+  same debug keystore (installs over v0.3.0).
+
+## v0.3.0 — Android UI redesign + credential rotation (2026-12-18)
+- Android: full UI redesign — final red-bucket logo (header + launcher
+  icon), navy/ice palette, Roboto throughout, card sections with morph
+  line icons (no dots/badges), touch-sized fields (label above, 52dp,
+  full width) and buttons (52dp), themed status/activity cards and
+  backup list rows.
+- Android: dark mode — follows the phone by default, with a persisted
+  Appearance toggle (System / Light / Dark) in the header; all
+  surfaces, fields, dialogs and list rows themed
+  (dark: #0A1424 bg, #16233C cards, #2A3E5F borders).
+- Android: credential rotation — new "Rotate credentials" section.
+  Paste new keys after rotating in the TinyBucket dashboard/admin; the
+  app tests the new keys against the configured endpoint/bucket first
+  and only replaces the stored keys on success (a typo can't lock you
+  out; old keys stay untouched on failure). Records and shows the
+  rotated-at date. New-key fields clear after a successful switch.
+- Android versionCode 3 / versionName 0.3.0. Same debug keystore, so
+  the APK installs over previous builds. Not yet device-tested or
+  published at time of writing.
+
 ## Unreleased — Phases 21-30 encryption + Android encryption toggle
 - Phase 21: Argon2id passphrase KDF (64 MiB/t=3/p=1, stored params,
   bounds-checked) with regression test vector.

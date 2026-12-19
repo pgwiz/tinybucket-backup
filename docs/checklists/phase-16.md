@@ -2,24 +2,28 @@
 
 **Milestone:** TinyBucket remote store (11-20)
 **Phase:** Remote dedup check: skip chunks already present server-side
-**Status:** ⬜ Not started
+**Status:** ✅ Done (local, pending push/CI) (2026-12-18 overnight)
 
 ## Tasks
-- [ ] Implement: Remote dedup check: skip chunks already present server-side
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: Remote dedup check: skip chunks already present server-side
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (or platform build verified for shells)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-18)
+
+Bulk remote chunk index (one paginated LIST) for snapshots with >16 unique chunks, per-chunk HEAD below that; `push --dry-run` dedup plan (present/missing/bytes). Tests: plan before/after push + re-push sends nothing. Docs: docs/REMOTE.md.

@@ -16,10 +16,24 @@ chunk_min_bytes = 65536        # content-defined chunking (docs/STORE.md)
 chunk_avg_bytes = 262144
 chunk_max_bytes = 1048576
 compression_level = 6          # DEFLATE 0-9, 0 = off
-keep_snapshots = 30
+keep_snapshots = 30           # retention keep-last (docs/SNAPSHOTS.md)
+keep_daily = 7                # retention GFS (0 disables a rule)
+keep_weekly = 4
+keep_monthly = 12
 verify_on_backup = true
 follow_symlinks = false
-bandwidth_limit_kbps = 5000   # optional; omit for unlimited
+bandwidth_limit_kbps = 5000   # optional; omit for unlimited (kilobits/sec)
+transfer_concurrency = 4      # parallel push/pull chunk transfers, 1-32
+exclude = ["*.log"]           # glob patterns (docs/EXCLUDES.md)
+include = ["important.log"]   # re-include after exclude
+exclude_presets = false       # per-profile preset excludes (opt-in)
+pre_backup_hooks = []         # shell hooks before backup (docs/OPERATIONS.md)
+post_backup_hooks = []        # shell hooks after (TB_BACKUP_STATUS set)
+db_dumps = []                 # "name=command", stdout -> db-dumps/ in snapshot
+hook_timeout_secs = 600       # per hook/dump timeout
+known_folders = false         # personal known-folder presets as sources
+known_folder_presets = []     # empty = documents,desktop,pictures
+schedule = "daily:02:30"      # optional; tb-backup schedule generate
 escrow = "none"               # none | server (optional server escrow)
 recovery_key_file = "/path/recovery.key"  # generated in Phase 23
 sources = [
@@ -33,9 +47,12 @@ sources = [
 | Key | server | personal |
 |---|---|---|
 | keep_snapshots | 30 | 90 |
+| keep_daily / weekly / monthly | 7 / 4 / 12 | 7 / 4 / 12 |
 | verify_on_backup | true | true |
 | follow_symlinks | false | false |
 | bandwidth_limit_kbps | unlimited | unlimited |
+| transfer_concurrency | 4 | 2 |
+| exclude_presets | false | false |
 | chunk min/avg/max | 64K/256K/1M | 64K/256K/1M |
 | compression_level | 6 | 3 |
 
@@ -44,9 +61,13 @@ sources = [
 Any `TB_BACKUP_*` variable overrides the file for that run (never written
 back): `PROFILE`, `DEVICE_NAME`, `STORE_DIR`, `ENDPOINT`, `BUCKET`,
 `ESCROW`, `KEEP_SNAPSHOTS`, `VERIFY_ON_BACKUP`, `FOLLOW_SYMLINKS`,
-`BANDWIDTH_LIMIT_KBPS`, `CHUNK_MIN_BYTES`, `CHUNK_AVG_BYTES`,
-`CHUNK_MAX_BYTES`, `COMPRESSION_LEVEL`, `S3_REGION`, `S3_PREFIX`, and
-`SOURCES` (OS path-list separated, `:` on Unix, `;` on Windows).
+`BANDWIDTH_LIMIT_KBPS`, `TRANSFER_CONCURRENCY`, `EXCLUDE` /
+`INCLUDE` (path-list separated patterns), `EXCLUDE_PRESETS`,
+`KEEP_DAILY` / `KEEP_WEEKLY` / `KEEP_MONTHLY`, `CHUNK_MIN_BYTES`,
+`CHUNK_AVG_BYTES`, `CHUNK_MAX_BYTES`, `COMPRESSION_LEVEL`,
+`S3_REGION`, `S3_PREFIX`, `HOOK_TIMEOUT_SECS`, `KNOWN_FOLDERS`,
+`SCHEDULE`, and `SOURCES` (OS path-list separated,
+`:` on Unix, `;` on Windows).
 S3 credentials are separate and env-only: `TB_BACKUP_S3_ACCESS_KEY`
 and `TB_BACKUP_S3_SECRET_KEY` — putting credential keys in the config
 file is a parse error. Example:

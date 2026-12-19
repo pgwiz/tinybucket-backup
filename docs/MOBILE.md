@@ -1,8 +1,17 @@
 # TinyBucket Backup — Android app
 
-Native Java single-activity app (programmatic blue/white UI, no Gradle,
-no third-party dependencies) in [`android/`](../android/). Package
+Native Java single-activity app (programmatic UI, no Gradle, no
+third-party dependencies) in [`android/`](../android/). Package
 `cloud.pgwiz.tinybucketbackup`, minSdk 26, targetSdk 34.
+
+**v0.3.0 UI:** final red-bucket logo in the navy header and as the
+launcher icon, navy/ice palette, Roboto throughout, card sections with
+morph line icons (no dots/badges), label-above full-width fields
+(52dp) and 52dp buttons sized for touch at 360-412dp widths. Dark mode
+follows the phone by default; the header Appearance pill cycles
+System / Light / Dark and persists the choice (dark palette:
+`#0A1424` background, `#16233C` cards, `#2A3E5F` borders, `#EDF3FC`
+text).
 
 ## What it does
 
@@ -36,7 +45,17 @@ no third-party dependencies) in [`android/`](../android/). Package
    instead. With encryption ON it **fails closed**: the passphrase is
    not stored, so it reminds you to open the app rather than upload
    plaintext. Survives reboot (`RECEIVE_BOOT_COMPLETED`).
-9. **Friendly errors** — auth (401/403), missing bucket/file (404),
+9. **Rotate credentials** — section 2. Rotate/create the key in the
+   TinyBucket dashboard or admin first (server-side rotation kills the
+   old secret instantly), then paste the new access/secret keys and tap
+   **Test new keys & switch**. The app runs the same HEAD + LIST test
+   with the *new* keys against the configured endpoint/bucket/device/
+   region and only replaces the stored keys if that succeeds; on
+   failure the old credentials stay untouched and the error is shown.
+   A successful rotation clears the new-key fields, records a
+   `credentials_rotated_at` timestamp and shows "Credentials rotated
+   <date>".
+10. **Friendly errors** — auth (401/403), missing bucket/file (404),
    server (5xx), DNS/timeout/refused/TLS and wrong-passphrase errors
    are mapped to short actionable messages.
 

@@ -1,6 +1,6 @@
 # Phase checklists
 
-One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1–7, 11–13 and 21–30 done (25/29 partial: live escrow upload + external crypto review pending), Android mobile shell (45/46) partial-early with encryption toggle.
+One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1–20, 21–30, 31 and 34 done (25/29/33 partial: live escrow upload, external crypto review, verbose logging pending), Android mobile shell (45/46) partial-early with encryption toggle (v0.3.2 APK). CLI v0.4.0.
 
 - ✅ [Phase 01](phase-01.md) — Workspace scaffold: core+CLI crates, profiles, hybrid key model, local snapshot store, tests, CI
 - ✅ [Phase 02](phase-02.md) — Config file v2: validation, env overrides, per-profile defaults, config doctor command
@@ -9,19 +9,19 @@ One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1�
 - ✅ [Phase 05](phase-05.md) — SHA-256 content addressing replacing placeholder hash; integrity verify command
 - ✅ [Phase 06](phase-06.md) — Deduplication: chunk store, reference counting, GC dry-run
 - ✅ [Phase 07](phase-07.md) — Compression: zstd chunk compression with level config and ratio reporting
-- ⬜ [Phase 08](phase-08.md) — Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
-- ⬜ [Phase 09](phase-09.md) — Exclude/include rules: glob patterns, .tbignore, per-profile presets
-- ⬜ [Phase 10](phase-10.md) — Restore v2: selective restore, point-in-time listing, overwrite safety prompts
+- ✅ [Phase 08](phase-08.md) — Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
+- ✅ [Phase 09](phase-09.md) — Exclude/include rules: glob patterns, .tbignore, per-profile presets
+- ✅ [Phase 10](phase-10.md) — Restore v2: selective restore, point-in-time listing, overwrite safety prompts
 - ✅ [Phase 11](phase-11.md) — TinyBucket S3 client: SigV4 signing, endpoint/bucket config, health check
 - ✅ [Phase 12](phase-12.md) — Remote snapshot upload: manifest + chunks, resume on failure
 - ✅ [Phase 13](phase-13.md) — Remote list/restore: download chunks, verify hashes, selective restore
-- ⬜ [Phase 14](phase-14.md) — Multipart upload for large chunks with part retry
-- ⬜ [Phase 15](phase-15.md) — Bandwidth limits, concurrency controls, progress reporting
-- ⬜ [Phase 16](phase-16.md) — Remote dedup check: skip chunks already present server-side
-- ⬜ [Phase 17](phase-17.md) — Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
-- ⬜ [Phase 18](phase-18.md) — Server profile: pre/post backup hooks, database dump integration points
-- ⬜ [Phase 19](phase-19.md) — Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
-- ⬜ [Phase 20](phase-20.md) — Scheduled backups: systemd timer / Task Scheduler / launchd generators
+- ✅ [Phase 14](phase-14.md) — Multipart upload for large chunks with part retry
+- ✅ [Phase 15](phase-15.md) — Bandwidth limits, concurrency controls, progress reporting
+- ✅ [Phase 16](phase-16.md) — Remote dedup check: skip chunks already present server-side
+- ✅ [Phase 17](phase-17.md) — Retention policies: keep-last/keep-daily/weekly/monthly, prune with dry-run
+- ✅ [Phase 18](phase-18.md) — Server profile: pre/post backup hooks, database dump integration points
+- ✅ [Phase 19](phase-19.md) — Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
+- ✅ [Phase 20](phase-20.md) — Scheduled backups: systemd timer / Task Scheduler / launchd generators
 - ✅ [Phase 21](phase-21.md) — Argon2id passphrase KDF with parameter tuning and test vectors
 - ✅ [Phase 22](phase-22.md) — AEAD chunk encryption (XChaCha20-Poly1305) with nonce management
 - ✅ [Phase 23](phase-23.md) — Recovery key file generation, import, and restore-from-recovery flow
@@ -32,10 +32,10 @@ One checklist per phase (Peter's request, 2026-12-17). Status reflects phases 1�
 - ✅ [Phase 28](phase-28.md) — Encrypted manifest option and metadata leakage review
 - 🟡 [Phase 29](phase-29.md) — Threat model document and external crypto design review checklist
 - ✅ [Phase 30](phase-30.md) — Restore drill command: verify a snapshot end-to-end without writing files
-- ⬜ [Phase 31](phase-31.md) — Integrity scrubber: scheduled chunk verification, corruption reporting
+- ✅ [Phase 31](phase-31.md) — Integrity scrubber: scheduled chunk verification, corruption reporting
 - ⬜ [Phase 32](phase-32.md) — Self-update: signed release check and update command
-- ⬜ [Phase 33](phase-33.md) — Structured logging, log rotation, verbose/quiet modes
-- ⬜ [Phase 34](phase-34.md) — Metrics/status JSON output for monitoring integration
+- 🟡 [Phase 33](phase-33.md) — Structured logging, log rotation, verbose/quiet modes
+- ✅ [Phase 34](phase-34.md) — Metrics/status JSON output for monitoring integration
 - ⬜ [Phase 35](phase-35.md) — Notifications: webhook on success/failure, email via TinyBucket relay
 - ⬜ [Phase 36](phase-36.md) — Watch mode: filesystem-change triggered incremental backup
 - ⬜ [Phase 37](phase-37.md) — Open-file handling: VSS on Windows, snapshot hooks on Linux

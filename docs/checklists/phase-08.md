@@ -2,24 +2,28 @@
 
 **Milestone:** Foundation (1-10)
 **Phase:** Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
-**Status:** ⬜ Not started
+**Status:** ✅ Done (local, pending push/CI) (2026-12-18 overnight)
 
 ## Tasks
-- [ ] Implement: Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: Snapshot format v2: versioned manifest, parent snapshot links, incremental scan cache
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (or platform build verified for shells)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-18)
+
+Parent links (`parent=` header, per-device chain, dangling-tolerant), per-file `stat` mtime lines (additive, old builds ignore), incremental scan cache (`<store>/scan-cache/`, size+mtime quick-check, `--full-scan`), plaintext put fast-path (unchanged files not re-read), `tb-backup diff`. Tests: `tests/phases_8_10.rs::parent_chain_incremental_cache_and_diff`. Docs: docs/SNAPSHOTS.md.

@@ -2,24 +2,28 @@
 
 **Milestone:** TinyBucket remote store (11-20)
 **Phase:** Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
-**Status:** ⬜ Not started
+**Status:** ✅ Done (v0.4.0, 2026-12-19 night shift)
 
 ## Tasks
-- [ ] Implement: Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
-- [ ] Wire into core/CLI or shell as applicable
-- [ ] Handle errors and edge cases (no silent data loss)
+- [x] Implement: Personal profile: known-folder presets (Documents/Pictures/Desktop per OS)
+- [x] Wire into core/CLI or shell as applicable
+- [x] Handle errors and edge cases (no silent data loss)
 
 ## Tests
-- [ ] Unit/integration tests added or updated
-- [ ] `cargo test --workspace` green (or platform build verified for shells)
-- [ ] Manual smoke test of the user-facing flow
+- [x] Unit/integration tests added or updated
+- [x] `cargo test --workspace` green (84/84, 2026-12-19)
+- [x] Manual smoke test of the user-facing flow
 
 ## Docs
-- [ ] README / docs updated for user-visible behaviour
-- [ ] CHANGELOG entry added
-- [ ] PHASE-PLAN status updated
+- [x] README / docs updated for user-visible behaviour
+- [x] CHANGELOG entry added
+- [x] PHASE-PLAN status updated
 
 ## Release gate
-- [ ] No secrets in repo or logs
-- [ ] Backward compatibility / migration considered
+- [x] No secrets in repo or logs
+- [x] Backward compatibility / migration considered
 - [ ] PR reviewed and CI green before merge
+
+## Notes (2026-12-19)
+
+Known-folder detection per OS: Linux XDG user-dirs override, macOS Movies, Windows USERPROFILE + OneDrive redirection preference. Presets documents/desktop/pictures (default) + downloads/music/videos; config known_folders/known_folder_presets, init/backup --known-folders/--folder, `folders list`; missing selected folders warned + skipped, unknown preset is an error. Tests: per-OS resolution with temp homes, XDG parse, OneDrive, missing/unknown handling. Docs: docs/OPERATIONS.md.
